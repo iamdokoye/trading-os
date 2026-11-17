@@ -1,0 +1,28 @@
+# Long-running PublicNode gRPC reliability probe.
+#
+#   docker compose -f infra/docker-compose.probe.yml up -d --build
+#   docker compose -f infra/docker-compose.probe.yml logs -f
+#   docker compose -f infra/docker-compose.probe.yml down
+#
+# Secrets come from the gitignored .env at the repo root (never baked into the
+# image). The probe runs in 6-hour chunks; each chunk writes a JSON report and
+# an events log to ./probe_output/, then the container restarts for the next.
+#
+# NOTE: this records reliability (disconnects, gaps, throughput), not
+# transactions. Set GRPC_ADDRESSES in .env to a narrow filter; the default
+# Pump.fun program filter is ~375 KB/s (~32 GB/day) and may hit fair-use limits.
+services:
+  grpc-probe:
+    build:
+      context: ..
+      dockerfile: infra/probe/Dockerfile
+    env_file:
+      - ../.env
+    volumes:
+      - ../probe_output:/app/probe_output
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

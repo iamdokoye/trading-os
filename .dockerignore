@@ -1,0 +1,11 @@
+.git
+.venv
+venv
+.env
+.env.*
+!.env.example
+probe_output
+docs
+**/__pycache__
+*.pyc
+.DS_Store
