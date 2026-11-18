@@ -1,0 +1,30 @@
+{
+  "name": "@trading-os/gateway",
+  "version": "0.1.0",
+  "description": "Telegram Gateway, DexScreener/CA Parser, Gatekeeper Auditor, and Jito Execution Adapter for Trading OS",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/bot.ts",
+    "bot:tg": "tsx src/bot.ts",
+    "bot:vet": "tsx src/worker-vet.ts",
+    "bot:exec": "tsx src/worker-exec.ts",
+    "dev": "tsx watch src/bot.ts",
+    "test": "tsx src/test.ts",
+    "test:unit": "tsx src/test_exit_timing.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.98.0",
+    "bs58": "^6.0.0",
+    "dotenv": "^16.4.7",
+    "grammy": "^1.35.0",
+    "ioredis": "^5.4.2",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

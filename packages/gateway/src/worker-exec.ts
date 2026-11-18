@@ -1,0 +1,1126 @@
+/**
+ * BOT 3: Execution Engine, Dual-Track Strategy Shadow Runner & 5-Layer Smart Exit Watcher
+ *
+ * Upgrades aligned with docs/RULES.md §2–§3 & docs/experiments/PROTOCOL.md:
+ *  1. Never mixes strategies: every `exp-002` trigger opens TWO clearly labelled paper records:
+ *       - `exp-002-protocol-6h`    : strictly fixed 6h time exit, zero stops (tests raw signal)
+ *       - `exp-002-managed-5layer` : identical entry, managed by Bot 3's 5-layer TP/Anti-Rug engine
+ *  2. Depth-based fill realism: uses live Jupiter reverse quotes (token -> SOL) on exits, falling
+ *     back to constant-product AMM slippage (`tradeUsd / (0.5 * liqUsd + tradeUsd)`) + DEX fee + Jito tip.
+ *  3. Stage 4 Latency Logger (`paper_fills`): logs trigger price at T+0s, T+5s, and T+15s alongside
+ *     Jupiter quoted impact vs. constant-product modeled impact.
+ */
+import { LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { Redis } from "ioredis";
+import { config } from "./config.js";
+import {
+  cancelLimitOrder,
+  closeConnections,
+  createLimitOrder,
+  getBotSettings,
+  getOpenLimitOrders,
+  getOpenPositions,
+  getPortfolioSummary,
+  getPositionById,
+  getSnapshotTicksSince,
+  getWatchedWallets,
+  getWatchlist,
+  hasPositionForMint,
+  openPosition,
+  publishAlert,
+  pushToExecQueue,
+  recordPaperFill,
+  recordPositionExit,
+  touchWatchlistAlert,
+  updateLimitOrderStatus,
+  updatePaperFillLatency,
+  updatePositionTick,
+  updateWatchedWalletCursor,
+  type ExecJobPayload,
+  type LimitOrder,
+  type WatchlistItem,
+} from "./db.js";
+import {
+  computeConstantProductImpactPct,
+  executeBuyOrder,
+  executeSellOrder,
+  getJupiterSellQuote,
+  getLiveSolUsdPrice,
+  type ExecutionOverrides,
+} from "./jito.js";
+import {
+  evaluatorFor,
+  type ExitDecision,
+  type LiveMarketTick,
+  type OpenPositionState,
+} from "./exit_analyzer.js";
+import { impliedPriceUsdFromQuote, replayMissedWindow } from "./exit_pricing.js";
+import { auditToken } from "./gatekeeper.js";
+import { resolveToken } from "./parser.js";
+import { scanWalletForNewBuys } from "./wallet.js";
+
+interface DexLivePair {
+  chainId: string;
+  dexId: string;
+  pairAddress: string;
+  baseToken: { address: string; symbol?: string };
+  priceUsd?: string;
+  liquidity?: { usd?: number };
+  volume?: { m5?: number; h1?: number };
+  txns?: { m5?: { buys?: number; sells?: number } };
+  priceChange?: { m5?: number };
+}
+
+/**
+ * Calculates realistic exit SOL proceeds using:
+ *  1. Live Jupiter reverse quote (`token -> SOL`) when available and not a zero-liq rug, OR
+ *  2. Constant-product AMM depth slippage formula (`tradeUsd / (0.5 * liqUsd + tradeUsd)`) + 0.25% DEX fee + Jito tip.
+ */
+async function calculateRealisticExitSol(
+  pos: OpenPositionState,
+  sellPctOfOriginal: number,
+  exitPriceUsd: number,
+  exitLiquidityUsd: number,
+  isEmergency: boolean,
+  allowLiveQuote: boolean = true,
+  overrides?: ExecutionOverrides
+): Promise<{
+  netSol: number;
+  jupiterImpactPct: number | null;
+  cpImpactPct: number;
+  source: "jupiter_live" | "jito_live" | "constant_product";
+  liveError?: string;
+}> {
+  if (pos.entryPriceUsd <= 0 || exitPriceUsd <= 0 || exitLiquidityUsd <= 0) {
+    return { netSol: 0, jupiterImpactPct: null, cpImpactPct: 100, source: "constant_product" };
+  }
+
+  const solUsd = await getLiveSolUsdPrice();
+  const solCostBasis = pos.entrySol * (sellPctOfOriginal / 100);
+  const priceRatio = exitPriceUsd / pos.entryPriceUsd;
+  const grossSol = solCostBasis * priceRatio;
+  const tradeUsd = grossSol * solUsd;
+
+  const cpImpactPct = computeConstantProductImpactPct(tradeUsd, exitLiquidityUsd);
+  const tipSol = overrides?.jitoTipSol ?? config.jitoTipSol;
+  const slipBps = Math.min(config.maxSlippageBps, Math.max(10, Math.round(overrides?.slippageBps ?? config.maxSlippageBps)));
+
+  if (pos.mode === "live" && allowLiveQuote && pos.rawTokensHeld && exitLiquidityUsd >= 500) {
+    const rawTotal = BigInt(pos.rawTokensHeld);
+    const sellBps = BigInt(Math.round(sellPctOfOriginal * 100));
+    const rawSell = (rawTotal * sellBps) / BigInt(10000);
+    if (rawSell > BigInt(0)) {
+      const liveRes = await executeSellOrder(pos.mintAddress, rawSell.toString(), {
+        slippageBps: slipBps,
+        jitoTipSol: tipSol,
+      });
+      if (liveRes.ok) {
+        const netSol = Math.max(0, Number((liveRes.solOut - liveRes.jitoTipSol).toFixed(6)));
+        return {
+          netSol,
+          jupiterImpactPct: Number(liveRes.priceImpactPct.toFixed(4)),
+          cpImpactPct,
+          source: "jito_live",
+        };
+      }
+      return {
+        netSol: 0,
+        jupiterImpactPct: liveRes.priceImpactPct || null,
+        cpImpactPct,
+        source: "jito_live",
+        liveError: liveRes.error || "Live sell execution failed",
+      };
+    }
+  }
+
+  // Attempt live Jupiter reverse quote if we know exact raw tokens held and pool isn't dead
+  if (allowLiveQuote && pos.rawTokensHeld && !isEmergency && exitLiquidityUsd >= 2000) {
+    try {
+      const rawTotal = BigInt(pos.rawTokensHeld);
+      const sellBps = BigInt(Math.round(sellPctOfOriginal * 100));
+      const rawSell = (rawTotal * sellBps) / BigInt(10000);
+      if (rawSell > BigInt(0)) {
+        const quote = await getJupiterSellQuote(
+          pos.mintAddress,
+          rawSell.toString(),
+          slipBps
+        );
+        const quotedSol = Number(quote.outAmount) / LAMPORTS_PER_SOL;
+        const jupImpactPct = Number(quote.priceImpactPct || 0) * 100;
+        const netSol = Math.max(0, Number((quotedSol - tipSol).toFixed(6)));
+        return {
+          netSol,
+          jupiterImpactPct: Number(jupImpactPct.toFixed(4)),
+          cpImpactPct,
+          source: "jupiter_live",
+        };
+      }
+    } catch {
+      // Fall through cleanly to constant-product depth model
+    }
+  }
+
+  // Depth-based constant-product model (2x impact multiplier during emergency panic sells)
+  const effectiveImpactFrac = Math.min(0.95, (cpImpactPct / 100) * (isEmergency ? 2.0 : 1.0));
+  const dexFeeFrac = 0.0025; // 25 bps AMM fee
+  const netSol = grossSol * (1 - effectiveImpactFrac - dexFeeFrac) - tipSol;
+  return {
+    netSol: Math.max(0, Number(netSol.toFixed(6))),
+    jupiterImpactPct: null,
+    cpImpactPct,
+    source: "constant_product",
+  };
+}
+
+async function fetchLiveTicksForMints(mints: string[]): Promise<Map<string, LiveMarketTick>> {
+  const ticks = new Map<string, LiveMarketTick>();
+  if (mints.length === 0) return ticks;
+
+  const now = new Date();
+  const url = `https://api.dexscreener.com/latest/dex/tokens/${mints.join(",")}`;
+
+  try {
+    const resp = await fetch(url, {
+      signal: AbortSignal.timeout(1800),
+      headers: { Accept: "application/json" },
+    });
+    if (!resp.ok) return ticks;
+
+    const data = (await resp.json()) as { pairs?: DexLivePair[] };
+    const bestByMint = new Map<string, DexLivePair>();
+
+    for (const p of data.pairs || []) {
+      if (p.chainId !== "solana") continue;
+      const mint = p.baseToken?.address;
+      if (!mint) continue;
+      const liq = Number(p.liquidity?.usd || 0);
+      const curr = bestByMint.get(mint);
+      if (!curr || liq > Number(curr.liquidity?.usd || 0)) {
+        bestByMint.set(mint, p);
+      }
+    }
+
+    for (const mint of mints) {
+      const p = bestByMint.get(mint);
+      if (p) {
+        ticks.set(mint, {
+          priceUsd: Number(p.priceUsd || 0),
+          liquidityUsd: Number(p.liquidity?.usd || 0),
+          volume5mUsd: Number(p.volume?.m5 || 0),
+          buys5m: Number(p.txns?.m5?.buys || 0),
+          sells5m: Number(p.txns?.m5?.sells || 0),
+          priceChange5mPct: Number(p.priceChange?.m5 || 0),
+          observedAt: now,
+        });
+      } else {
+        ticks.set(mint, {
+          priceUsd: 0,
+          liquidityUsd: 0,
+          volume5mUsd: 0,
+          buys5m: 0,
+          sells5m: 0,
+          priceChange5mPct: -100,
+          observedAt: now,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn("[bot-3] Live tick fetch error:", (err as Error).message);
+  }
+
+  return ticks;
+}
+
+/**
+ * Non-blocking Stage 4 latency drift tracker: records real market price at T+5s and T+15s
+ * after a signal fires so we can measure whether paper fills match modeled fills within 5%.
+ */
+function scheduleFillLatencyAudit(fillId: number, mint: string, priceT0Usd: number): void {
+  const sampleAt = (delayMs: number, horizon: "5s" | "15s") => {
+    setTimeout(async () => {
+      try {
+        const ticks = await fetchLiveTicksForMints([mint]);
+        const t = ticks.get(mint);
+        if (t && t.priceUsd > 0) {
+          await updatePaperFillLatency(fillId, horizon, t.priceUsd, priceT0Usd);
+        }
+      } catch {
+        // Non-fatal telemetry probe
+      }
+    }, delayMs);
+  };
+
+  sampleAt(5000, "5s");
+  sampleAt(15000, "15s");
+}
+
+async function closeOpenOrdersForPosition(positionId: number): Promise<void> {
+  const openOrders = await getOpenLimitOrders();
+  for (const ord of openOrders) {
+    if (ord.positionId === positionId) {
+      await cancelLimitOrder(ord.id);
+    }
+  }
+}
+
+async function handleManualSellJob(job: ExecJobPayload): Promise<void> {
+  if (!job.positionId) {
+    console.warn("[bot-3] Manual sell job missing positionId.");
+    return;
+  }
+
+  const pos = await getPositionById(job.positionId);
+  if (!pos || pos.status !== "open" || pos.remainingPct <= 0) {
+    if (job.sourceOrderId) {
+      await updateLimitOrderStatus(job.sourceOrderId, "failed", "Position already closed or missing");
+    }
+    await publishAlert(`ℹ️ Sell skipped: Position #${job.positionId} is already closed.`);
+    return;
+  }
+
+  // Strictly protect scientific control arm per docs/experiments/PROTOCOL.md
+  if (pos.strategy === "exp-002-protocol-6h") {
+    if (job.sourceOrderId) {
+      await updateLimitOrderStatus(job.sourceOrderId, "cancelled", "Control arm locked");
+    }
+    await publishAlert(
+      `🔒 *SELL BLOCKED* — Position #${pos.id} (${pos.symbol}) is on scientific control arm \`exp-002-protocol-6h\` and cannot be manually closed.`
+    );
+    return;
+  }
+
+  const requestedPct = Math.min(100, Math.max(1, Number(job.sellPct ?? 100)));
+  let soldPctOfOriginal = Number(((pos.remainingPct * requestedPct) / 100).toFixed(2));
+  const closesPosition = requestedPct >= 100 || soldPctOfOriginal >= pos.remainingPct - 0.05;
+  if (closesPosition) {
+    soldPctOfOriginal = pos.remainingPct;
+  }
+  const newRemainingPct = closesPosition
+    ? 0
+    : Number(Math.max(0, pos.remainingPct - soldPctOfOriginal).toFixed(2));
+
+  const liveTicks = await fetchLiveTicksForMints([pos.mintAddress]);
+  const fallbackTick: LiveMarketTick = {
+    priceUsd: pos.lastPriceUsd || pos.entryPriceUsd,
+    liquidityUsd: pos.lastLiquidityUsd || pos.entryLiquidityUsd,
+    volume5mUsd: 0,
+    buys5m: 0,
+    sells5m: 0,
+    priceChange5mPct: 0,
+    observedAt: new Date(),
+  };
+  let tick = liveTicks.get(pos.mintAddress) ?? fallbackTick;
+  tick = await withJupiterMark(pos, tick);
+
+  const isPanic = Boolean(job.rationale?.includes("PANIC"));
+  const exitPricing = await calculateRealisticExitSol(
+    pos,
+    soldPctOfOriginal,
+    tick.priceUsd,
+    tick.liquidityUsd,
+    isPanic,
+    true,
+    { slippageBps: job.slippageBps, jitoTipSol: job.jitoTipSol }
+  );
+
+  if (exitPricing.liveError) {
+    if (job.sourceOrderId) {
+      await updateLimitOrderStatus(job.sourceOrderId, "failed", exitPricing.liveError);
+    }
+    await publishAlert(
+      `🛑 *LIVE SELL ABORTED* — *${pos.symbol}* (#${pos.id})\n• Reason: ${exitPricing.liveError}`
+    );
+    return;
+  }
+
+  const solProceeds = exitPricing.netSol;
+  const totalRealizedSol = Number((pos.realizedSol + solProceeds).toFixed(6));
+  const netPnlSol = totalRealizedSol - pos.entrySol;
+  const netPnlPct = pos.entrySol > 0 ? (netPnlSol / pos.entrySol) * 100 : 0;
+  const eventType = isPanic ? "PANIC_SELL" : job.sourceOrderId ? "LIMIT_EXIT" : "MANUAL_SELL";
+
+  await recordPositionExit({
+    posId: pos.id,
+    eventType,
+    soldPctOfOriginal,
+    newRemainingPct,
+    closesPosition,
+    markTp1: pos.tp1Taken,
+    markTp2: pos.tp2Taken,
+    priceUsd: tick.priceUsd,
+    liquidityUsd: tick.liquidityUsd,
+    peakPriceUsd: Math.max(pos.peakPriceUsd, tick.priceUsd),
+    peakLiquidityUsd: Math.max(pos.peakLiquidityUsd, tick.liquidityUsd),
+    solProceeds,
+    totalRealizedSol,
+    entrySol: pos.entrySol,
+    reason: job.rationale || `Manual sell (${requestedPct}% of remaining)`,
+    metrics: {
+      requestedPct,
+      exitPricingSource: exitPricing.source,
+      markSource: tick.priceSource ?? "dexscreener",
+      jupiterImpactPct: exitPricing.jupiterImpactPct,
+      cpImpactPct: exitPricing.cpImpactPct,
+      sourceOrderId: job.sourceOrderId ?? null,
+    },
+  });
+
+  await recordPaperFill({
+    positionId: pos.id,
+    mintAddress: pos.mintAddress,
+    strategy: pos.strategy,
+    side: "SELL",
+    solAmount: solProceeds,
+    priceT0Usd: tick.priceUsd,
+    liquidityUsd: tick.liquidityUsd,
+    jupiterQuotedImpactPct: exitPricing.jupiterImpactPct,
+    cpModeledImpactPct: exitPricing.cpImpactPct,
+    fillOk: true,
+    notes: `${eventType} (${exitPricing.source}): sold ${soldPctOfOriginal}%`,
+  });
+
+  if (job.sourceOrderId) {
+    await updateLimitOrderStatus(job.sourceOrderId, "filled", `Proceeds: ${solProceeds} SOL`);
+  }
+  if (closesPosition) {
+    await closeOpenOrdersForPosition(pos.id);
+  }
+
+  const emoji = isPanic ? "🚨" : job.sourceOrderId ? "🎯" : "💸";
+  const statusLine = closesPosition
+    ? `• *FINAL NET PnL:* ${netPnlSol >= 0 ? "+" : ""}${netPnlSol.toFixed(4)} SOL (${netPnlPct >= 0 ? "+" : ""}${netPnlPct.toFixed(1)}%)`
+    : `• *Remaining Open:* ${newRemainingPct}% | *Realized:* ${totalRealizedSol.toFixed(4)} SOL`;
+
+  await publishAlert(
+    `${emoji} *${eventType}* — *${pos.symbol}* (#${pos.id})\n` +
+      `• *Sold:* ${requestedPct}% of remaining (${soldPctOfOriginal}% orig) -> *+${solProceeds.toFixed(4)} SOL*\n` +
+      `• *Price:* $${tick.priceUsd.toPrecision(4)} (${exitPricing.source})\n` +
+      `${statusLine}`
+  );
+}
+
+async function handleExecJob(job: ExecJobPayload): Promise<void> {
+  if (job.action === "SELL") {
+    await handleManualSellJob(job);
+    return;
+  }
+
+  // 1. Check hard risk limits (RULES.md §2) — count distinct open mints so shadow pair counts as 1 slot
+  const [openPositions, portfolio] = await Promise.all([
+    getOpenPositions(),
+    getPortfolioSummary(),
+  ]);
+
+  const distinctOpenMints = new Set(openPositions.map((p) => p.mintAddress));
+  if (distinctOpenMints.size >= config.maxConcurrentPositions && !distinctOpenMints.has(job.mint)) {
+    if (job.sourceOrderId) {
+      await updateLimitOrderStatus(
+        job.sourceOrderId,
+        "failed",
+        `Max concurrent positions (${config.maxConcurrentPositions}) reached`
+      );
+    }
+    console.log(
+      `[bot-3] Skipping ${job.symbol}: max concurrent positions (${config.maxConcurrentPositions} distinct tokens) reached.`
+    );
+    return;
+  }
+
+  if (portfolio.dailyRealizedPnlSol <= -config.dailyMaxLossSol) {
+    if (job.sourceOrderId) {
+      await updateLimitOrderStatus(job.sourceOrderId, "failed", "Daily drawdown limit breached");
+    }
+    console.warn(
+      `[bot-3] HALTED: daily realized loss (${portfolio.dailyRealizedPnlSol.toFixed(4)} SOL) breached limit (-${config.dailyMaxLossSol} SOL).`
+    );
+    await publishAlert(
+      `🚨 *BOT 3 RISK HALT*: Daily drawdown limit breached (${portfolio.dailyRealizedPnlSol.toFixed(4)} SOL). New entries paused.`
+    );
+    return;
+  }
+
+  // Determine which strategy track(s) to open (never mix protocol 6h hold with managed exits!)
+  const strategiesToOpen: string[] =
+    job.strategy === "exp-002"
+      ? ["exp-002-protocol-6h", "exp-002-managed-5layer"]
+      : [job.strategy];
+
+  // Filter out any track already opened for this mint (allow scaling into manual_tg)
+  const pendingStrategies: string[] = [];
+  for (const strat of strategiesToOpen) {
+    if (strat === "manual_tg" || !(await hasPositionForMint(job.mint, strat))) {
+      pendingStrategies.push(strat);
+    }
+  }
+  if (pendingStrategies.length === 0) {
+    console.log(`[bot-3] Skipping ${job.symbol}: already tracked for ${strategiesToOpen.join(", ")}.`);
+    return;
+  }
+
+  // 2. Fetch live quote & compute both Jupiter impact and constant-product impact
+  const solUsd = await getLiveSolUsdPrice();
+  const cpImpactPct = computeConstantProductImpactPct(job.solAmount * solUsd, job.liquidityUsd);
+  const fill = await executeBuyOrder(job.mint, job.solAmount, {
+    slippageBps: job.slippageBps,
+    jitoTipSol: job.jitoTipSol,
+  });
+
+  if (!fill.ok) {
+    await recordPaperFill({
+      positionId: null,
+      mintAddress: job.mint,
+      strategy: job.strategy,
+      side: "BUY",
+      solAmount: job.solAmount,
+      priceT0Usd: job.priceUsd,
+      liquidityUsd: job.liquidityUsd,
+      jupiterQuotedImpactPct: fill.priceImpactPct || null,
+      cpModeledImpactPct: cpImpactPct,
+      fillOk: false,
+      notes: fill.error,
+    });
+    if (job.sourceOrderId) {
+      await updateLimitOrderStatus(job.sourceOrderId, "failed", fill.error);
+    }
+    console.warn(`[bot-3] Order aborted for ${job.symbol}: ${fill.error}`);
+    await publishAlert(`🛑 *BOT 3 ENTRY ABORTED* — *${job.symbol}*\n• Reason: ${fill.error}`);
+    return;
+  }
+
+  // Also enforce constant-product depth slippage cap when Jupiter quote reads 0%
+  const worstImpactPct = Math.max(fill.priceImpactPct, cpImpactPct);
+  const maxImpactPct =
+    Math.min(config.maxSlippageBps, Math.max(10, job.slippageBps ?? config.maxSlippageBps)) / 100;
+  if (worstImpactPct > maxImpactPct) {
+    const errMsg = `Depth impact ${worstImpactPct.toFixed(2)}% (CP=${cpImpactPct.toFixed(2)}%, Jup=${fill.priceImpactPct.toFixed(2)}%) exceeds limit (${maxImpactPct.toFixed(2)}%).`;
+    await recordPaperFill({
+      positionId: null,
+      mintAddress: job.mint,
+      strategy: job.strategy,
+      side: "BUY",
+      solAmount: job.solAmount,
+      priceT0Usd: job.priceUsd,
+      liquidityUsd: job.liquidityUsd,
+      jupiterQuotedImpactPct: fill.priceImpactPct,
+      cpModeledImpactPct: cpImpactPct,
+      fillOk: false,
+      notes: errMsg,
+    });
+    if (job.sourceOrderId) {
+      await updateLimitOrderStatus(job.sourceOrderId, "failed", errMsg);
+    }
+    console.warn(`[bot-3] Depth-slippage abort for ${job.symbol}: ${errMsg}`);
+    return;
+  }
+
+  // 3. Persist position(s) + record Stage 4 latency fill audit (T+0s, T+5s, T+15s)
+  const openedIds: Array<{ id: number; strategy: string }> = [];
+  for (const strat of pendingStrategies) {
+    // Only the managed track would ever execute live in Stage 5; protocol track stays paper
+    const trackMode = strat === "exp-002-protocol-6h" ? "paper" : fill.mode;
+    const posId = await openPosition({
+      mintAddress: job.mint,
+      poolAddress: job.poolAddress,
+      symbol: job.symbol,
+      venue: job.venue,
+      mode: trackMode,
+      strategy: strat,
+      entrySol: job.solAmount,
+      entryPriceUsd: job.priceUsd,
+      entryLiquidityUsd: job.liquidityUsd,
+      rawTokensHeld: fill.estimatedTokensOut,
+      reason: job.rationale,
+      metrics: {
+        score: job.score,
+        jupiterImpactPct: fill.priceImpactPct,
+        cpImpactPct,
+        jitoTipSol: fill.jitoTipSol,
+        bundleId: fill.bundleId,
+        signature: fill.signature,
+      },
+    });
+    openedIds.push({ id: posId, strategy: strat });
+  }
+
+  // Record primary paper_fill latency audit for T+0s / T+5s / T+15s
+  const fillId = await recordPaperFill({
+    positionId: openedIds[0].id,
+    mintAddress: job.mint,
+    strategy: job.strategy,
+    side: "BUY",
+    solAmount: job.solAmount,
+    priceT0Usd: job.priceUsd,
+    liquidityUsd: job.liquidityUsd,
+    jupiterQuotedImpactPct: fill.priceImpactPct,
+    cpModeledImpactPct: cpImpactPct,
+    fillOk: true,
+    notes: `Opened tracks: ${openedIds.map((x) => `#${x.id}:${x.strategy}`).join(", ")}`,
+  });
+  scheduleFillLatencyAudit(fillId, job.mint, job.priceUsd);
+
+  if (job.sourceOrderId) {
+    await updateLimitOrderStatus(job.sourceOrderId, "filled", `Opened pos #${openedIds[0].id}`);
+  }
+
+  // Auto-attach user's default TP / SL limit orders for manual positions when configured
+  if (job.chatId && job.strategy === "manual_tg" && job.priceUsd > 0) {
+    try {
+      const settings = await getBotSettings(job.chatId);
+      if (settings.defaultTpPct && settings.defaultTpPct > 0) {
+        await createLimitOrder({
+          chatId: job.chatId,
+          mintAddress: job.mint,
+          poolAddress: job.poolAddress,
+          symbol: job.symbol,
+          venue: job.venue,
+          orderType: "TAKE_PROFIT",
+          targetPriceUsd: job.priceUsd * (1 + settings.defaultTpPct / 100),
+          sellPct: 100,
+          positionId: openedIds[0].id,
+          slippageBps: settings.slippageBps,
+          notes: `Auto TP +${settings.defaultTpPct}%`,
+        });
+      }
+      if (settings.defaultSlPct && settings.defaultSlPct > 0) {
+        await createLimitOrder({
+          chatId: job.chatId,
+          mintAddress: job.mint,
+          poolAddress: job.poolAddress,
+          symbol: job.symbol,
+          venue: job.venue,
+          orderType: "STOP_LOSS",
+          targetPriceUsd: job.priceUsd * Math.max(0.01, 1 - settings.defaultSlPct / 100),
+          sellPct: 100,
+          positionId: openedIds[0].id,
+          slippageBps: settings.slippageBps,
+          notes: `Auto SL -${settings.defaultSlPct}%`,
+        });
+      }
+    } catch (err) {
+      console.warn("[bot-3] Default TP/SL creation skipped:", (err as Error).message);
+    }
+  }
+
+  console.log(
+    `[bot-3] ✅ Opened ${openedIds.map((x) => `#${x.id}(${x.strategy})`).join(" + ")}: ${job.symbol} | ${job.solAmount} SOL @ $${job.priceUsd.toPrecision(4)} | JupImpact=${fill.priceImpactPct.toFixed(2)}% CPImpact=${cpImpactPct.toFixed(2)}%`
+  );
+
+  await publishAlert(
+    `${fill.mode === "paper" ? "🧪" : "⚡"} *BOT 3 OPENED (${fill.mode.toUpperCase()})* — *${job.symbol}*\n` +
+      `• *Tracks:* ${openedIds.map((x) => `\`#${x.id} ${x.strategy}\``).join(" & ")}\n` +
+      `• *Entry:* ${job.solAmount} SOL @ $${job.priceUsd.toPrecision(4)}\n` +
+      `• *Impact:* Jup ${fill.priceImpactPct.toFixed(2)}% | CP Depth ${cpImpactPct.toFixed(2)}% | *Liq:* $${Math.round(job.liquidityUsd).toLocaleString("en-US")}`
+  );
+}
+
+// ── Pricing integrity: Jupiter-implied marks ──────────────────────────────────────────────
+// DexScreener lags the pool, which let stops fire on stale prices while the realized Jupiter
+// proceeds told a different story (e.g. BI: stop at -15.3%, realized +2.55%). Managed positions
+// are therefore marked off a live Jupiter sell quote of the remaining tokens (the realizable
+// value). DexScreener remains the fallback and the source of liquidity / order-flow data.
+const markCache = new Map<number, { at: number; priceUsd: number }>();
+
+async function withJupiterMark(pos: OpenPositionState, tick: LiveMarketTick): Promise<LiveMarketTick> {
+  const dexTick: LiveMarketTick = { ...tick, priceSource: "dexscreener" };
+  // Protocol track has no price-driven exits, so it needs no mark. Rug/delist ticks stay on Dex data.
+  if (pos.strategy === "exp-002-protocol-6h") return dexTick;
+  if (!pos.rawTokensHeld || tick.priceUsd <= 0 || tick.liquidityUsd < 2000) return dexTick;
+
+  const cached = markCache.get(pos.id);
+  const nowMs = Date.now();
+  if (cached && nowMs - cached.at < config.jupiterMarkMs) {
+    return { ...tick, priceUsd: cached.priceUsd, priceSource: "jupiter_quote" };
+  }
+
+  try {
+    const rawSell =
+      (BigInt(pos.rawTokensHeld) * BigInt(Math.round(pos.remainingPct * 100))) / BigInt(10000);
+    if (rawSell <= BigInt(0)) return dexTick;
+    const quote = await getJupiterSellQuote(pos.mintAddress, rawSell.toString(), config.maxSlippageBps);
+    const quotedSol = Number(quote.outAmount) / LAMPORTS_PER_SOL;
+    const implied = impliedPriceUsdFromQuote(pos.entryPriceUsd, pos.entrySol, pos.remainingPct, quotedSol);
+    if (implied <= 0) return dexTick;
+
+    markCache.set(pos.id, { at: nowMs, priceUsd: implied });
+    const divergencePct = ((implied - tick.priceUsd) / tick.priceUsd) * 100;
+    if (Math.abs(divergencePct) >= 10) {
+      console.warn(
+        `[bot-3] Price divergence #${pos.id} ${pos.symbol}: Jupiter-implied $${implied.toPrecision(4)} vs Dex $${tick.priceUsd.toPrecision(4)} (${divergencePct.toFixed(1)}%)`
+      );
+    }
+    return { ...tick, priceUsd: implied, priceSource: "jupiter_quote" };
+  } catch {
+    return dexTick; // Jupiter unavailable: degrade to Dex price rather than stalling exits
+  }
+}
+
+// ── Exit timing integrity: replay windows the watcher missed ───────────────────────────────
+// If the process is suspended (laptop sleep) or stalls, a 6h exit used to fire at wake time at
+// the wake-time price (7h53m holds). On a detected gap, recorded snapshots are replayed through
+// the same evaluator so exits fire at the first snapshot that should have triggered them.
+let lastWatcherTickAt: Date | null = null;
+const replayFrom = new Map<number, Date>();
+
+async function evaluateLimitOrders(
+  orders: LimitOrder[],
+  ticks: Map<string, LiveMarketTick>
+): Promise<void> {
+  for (const order of orders) {
+    const tick = ticks.get(order.mintAddress);
+    if (!tick || tick.priceUsd <= 0) continue;
+
+    if (order.orderType === "BUY_DIP") {
+      if (tick.priceUsd > order.targetPriceUsd) continue;
+
+      await updateLimitOrderStatus(order.id, "triggered", `Hit $${tick.priceUsd.toPrecision(4)}`);
+      try {
+        const resolved = await resolveToken(order.mintAddress);
+        if (!resolved) {
+          await updateLimitOrderStatus(order.id, "failed", "DexScreener resolution failed");
+          await publishAlert(`🛑 *DIP BUY FAILED* — *${order.symbol}* (#${order.id}): Could not resolve token.`);
+          continue;
+        }
+        // Hard RULES.md §1/§2 Gatekeeper requirement before buying
+        const report = await auditToken(resolved);
+        if (!report.passed) {
+          const reason = report.failures.slice(0, 2).join("; ") || "Failed audit";
+          await updateLimitOrderStatus(order.id, "failed", `Gatekeeper blocked: ${reason}`);
+          await publishAlert(
+            `🛑 *DIP BUY BLOCKED BY GATEKEEPER* — *${order.symbol}* (#${order.id})\n• ${reason}`
+          );
+          continue;
+        }
+
+        const settings = await getBotSettings(order.chatId);
+        const solAmt = Math.min(config.maxTradeSol, Math.max(0.01, order.solAmount ?? settings.autoBuySol));
+        await pushToExecQueue({
+          action: "BUY",
+          mint: order.mintAddress,
+          poolAddress: order.poolAddress ?? resolved.poolAddress,
+          symbol: order.symbol || resolved.symbol,
+          venue: order.venue || resolved.venue,
+          strategy: "manual_tg",
+          solAmount: solAmt,
+          priceUsd: resolved.priceUsd || tick.priceUsd,
+          liquidityUsd: resolved.liquidityUsd || tick.liquidityUsd,
+          score: report.rugCheck.score ?? 100,
+          rationale: `Limit Dip Buy (#${order.id}) triggered <= $${order.targetPriceUsd.toPrecision(4)}`,
+          enqueuedAt: new Date().toISOString(),
+          slippageBps: Math.min(order.slippageBps, settings.slippageBps),
+          jitoTipSol: settings.jitoTipSol,
+          chatId: order.chatId,
+          sourceOrderId: order.id,
+        });
+      } catch (err) {
+        await updateLimitOrderStatus(order.id, "failed", (err as Error).message);
+      }
+      continue;
+    }
+
+    // TAKE_PROFIT or STOP_LOSS linked to a non-control open position
+    if (!order.positionId) {
+      await updateLimitOrderStatus(order.id, "failed", "Missing positionId");
+      continue;
+    }
+    const pos = await getPositionById(order.positionId);
+    if (!pos || pos.status !== "open" || pos.remainingPct <= 0) {
+      await cancelLimitOrder(order.id);
+      continue;
+    }
+    if (pos.strategy === "exp-002-protocol-6h") {
+      await cancelLimitOrder(order.id);
+      continue;
+    }
+
+    const hitTp = order.orderType === "TAKE_PROFIT" && tick.priceUsd >= order.targetPriceUsd;
+    const hitSl = order.orderType === "STOP_LOSS" && tick.priceUsd <= order.targetPriceUsd;
+    if (!hitTp && !hitSl) continue;
+
+    await updateLimitOrderStatus(order.id, "triggered", `Hit $${tick.priceUsd.toPrecision(4)}`);
+    const settings = await getBotSettings(order.chatId);
+    await pushToExecQueue({
+      action: "SELL",
+      mint: pos.mintAddress,
+      poolAddress: pos.poolAddress,
+      symbol: pos.symbol,
+      venue: pos.venue,
+      strategy: "manual_tg",
+      solAmount: 0,
+      priceUsd: tick.priceUsd,
+      liquidityUsd: tick.liquidityUsd,
+      score: 100,
+      rationale: `${order.orderType} (#${order.id}) triggered @ $${tick.priceUsd.toPrecision(4)}`,
+      enqueuedAt: new Date().toISOString(),
+      positionId: pos.id,
+      sellPct: order.sellPct ?? 100,
+      slippageBps: Math.min(order.slippageBps, settings.slippageBps),
+      jitoTipSol: settings.jitoTipSol,
+      chatId: order.chatId,
+      sourceOrderId: order.id,
+    });
+  }
+}
+
+async function evaluateWatchlistAlerts(
+  watchlist: WatchlistItem[],
+  ticks: Map<string, LiveMarketTick>
+): Promise<void> {
+  const nowMs = Date.now();
+  const COOLDOWN_MS = 5 * 60 * 1000;
+
+  for (const item of watchlist) {
+    const tick = ticks.get(item.mintAddress);
+    if (!tick || tick.priceUsd <= 0) continue;
+
+    if (item.lastAlertedAt && nowMs - new Date(item.lastAlertedAt).getTime() < COOLDOWN_MS) {
+      continue;
+    }
+
+    const hitAbove = item.alertAboveUsd !== null && tick.priceUsd >= item.alertAboveUsd;
+    const hitBelow = item.alertBelowUsd !== null && tick.priceUsd <= item.alertBelowUsd;
+    if (!hitAbove && !hitBelow) continue;
+
+    await touchWatchlistAlert(item.chatId, item.mintAddress);
+    const dir = hitAbove
+      ? `crossed ABOVE $${item.alertAboveUsd!.toPrecision(4)}`
+      : `dropped BELOW $${item.alertBelowUsd!.toPrecision(4)}`;
+    await publishAlert(
+      `🔔 *WATCHLIST ALERT* — *${item.symbol}*\n` +
+        `• Price ${dir} (Now: *$${tick.priceUsd.toPrecision(4)}* | Liq: $${Math.round(tick.liquidityUsd).toLocaleString("en-US")})\n` +
+        `• Mint: \`${item.mintAddress}\``
+    );
+  }
+}
+
+async function runWatcherTick(): Promise<void> {
+  const tickStartedAt = new Date();
+  const [openPositions, openOrders, watchlist] = await Promise.all([
+    getOpenPositions(),
+    getOpenLimitOrders(),
+    getWatchlist(),
+  ]);
+
+  if (
+    lastWatcherTickAt &&
+    tickStartedAt.getTime() - lastWatcherTickAt.getTime() > config.watcherGapSec * 1000
+  ) {
+    const gapSec = Math.round((tickStartedAt.getTime() - lastWatcherTickAt.getTime()) / 1000);
+    console.warn(
+      `[bot-3] ⚠️ Watcher gap of ${gapSec}s detected (sleep/stall). Replaying recorded snapshots for ${openPositions.length} open position(s).`
+    );
+    for (const p of openPositions) {
+      if (!replayFrom.has(p.id)) {
+        replayFrom.set(p.id, new Date(Math.max(lastWatcherTickAt.getTime(), p.openedAt.getTime())));
+      }
+    }
+  }
+  lastWatcherTickAt = tickStartedAt;
+
+  if (openPositions.length === 0 && openOrders.length === 0 && watchlist.length === 0) return;
+
+  const uniqueMints = Array.from(
+    new Set([
+      ...openPositions.map((p) => p.mintAddress),
+      ...openOrders.map((o) => o.mintAddress),
+      ...watchlist.map((w) => w.mintAddress),
+    ])
+  );
+  const ticks = await fetchLiveTicksForMints(uniqueMints);
+
+  await evaluateLimitOrders(openOrders, ticks);
+  await evaluateWatchlistAlerts(watchlist, ticks);
+
+  if (openPositions.length === 0) return;
+
+  for (const basePos of openPositions) {
+    let pos = basePos;
+    let tick: LiveMarketTick | undefined = ticks.get(pos.mintAddress);
+    let decision: ExitDecision | null = null;
+    let isReplay = false;
+
+    // 1. Catch up on any window the watcher missed, using recorded snapshots.
+    const since = replayFrom.get(pos.id);
+    if (since) {
+      try {
+        const snaps = await getSnapshotTicksSince(pos.mintAddress, since);
+        const r = replayMissedWindow(pos, snaps, tickStartedAt);
+        if (r.decision && r.tick) {
+          decision = r.decision;
+          tick = r.tick;
+          isReplay = true;
+          pos = r.state;
+          // Partial TPs don't close the position: keep replaying from this point next tick.
+          if (r.decision.closesPosition) replayFrom.delete(pos.id);
+          else replayFrom.set(pos.id, r.tick.observedAt);
+        } else {
+          replayFrom.delete(pos.id);
+          if (r.ticksReplayed > 0) {
+            pos = r.state;
+            await updatePositionTick(
+              pos.id,
+              pos.lastPriceUsd,
+              pos.lastLiquidityUsd,
+              pos.peakPriceUsd,
+              pos.peakLiquidityUsd
+            );
+          }
+        }
+      } catch (err) {
+        console.warn(`[bot-3] Snapshot replay failed for #${pos.id}:`, (err as Error).message);
+        replayFrom.delete(pos.id);
+      }
+    }
+
+    // 2. Normal live evaluation (Jupiter-implied mark for managed positions).
+    if (!decision) {
+      if (!tick) continue;
+      tick = await withJupiterMark(pos, tick);
+      // Strictly separate pure PROTOCOL 6h hold from managed 5-layer exit engine!
+      decision = evaluatorFor(pos.strategy)(pos, tick);
+    }
+    if (!tick) continue;
+
+    if (decision.action === "HOLD") {
+      await updatePositionTick(
+        pos.id,
+        tick.priceUsd,
+        tick.liquidityUsd,
+        decision.newPeakPriceUsd,
+        decision.newPeakLiquidityUsd
+      );
+      continue;
+    }
+
+    const isEmergency = decision.action === "LIQ_DRAIN_EXIT";
+    const exitPricing = await calculateRealisticExitSol(
+      pos,
+      decision.sellPctOfOriginal,
+      tick.priceUsd,
+      tick.liquidityUsd,
+      isEmergency,
+      !isReplay // historical exits can't use a live quote: price them off the snapshot via the depth model
+    );
+
+    const solProceeds = exitPricing.netSol;
+    const totalRealizedSol = Number((pos.realizedSol + solProceeds).toFixed(6));
+    const newRemainingPct = Number((pos.remainingPct - decision.sellPctOfOriginal).toFixed(2));
+    const netPnlSol = totalRealizedSol - pos.entrySol;
+    const netPnlPct = pos.entrySol > 0 ? (netPnlSol / pos.entrySol) * 100 : 0;
+
+    await recordPositionExit({
+      posId: pos.id,
+      eventType: decision.action,
+      soldPctOfOriginal: decision.sellPctOfOriginal,
+      newRemainingPct,
+      closesPosition: decision.closesPosition,
+      markTp1: decision.markTp1,
+      markTp2: decision.markTp2,
+      priceUsd: tick.priceUsd,
+      liquidityUsd: tick.liquidityUsd,
+      peakPriceUsd: decision.newPeakPriceUsd,
+      peakLiquidityUsd: decision.newPeakLiquidityUsd,
+      solProceeds,
+      totalRealizedSol,
+      entrySol: pos.entrySol,
+      reason: decision.reason,
+      metrics: {
+        gainPct: decision.gainPct,
+        peakGainPct: decision.peakGainPct,
+        drawdownFromPeakPct: decision.drawdownFromPeakPct,
+        buys5m: tick.buys5m,
+        sells5m: tick.sells5m,
+        volume5mUsd: tick.volume5mUsd,
+        exitPricingSource: exitPricing.source,
+        markSource: tick.priceSource ?? "dexscreener",
+        replayedFromSnapshot: isReplay,
+        decisionAt: tick.observedAt.toISOString(),
+        executedAt: tickStartedAt.toISOString(),
+        lateByMin: Number(((tickStartedAt.getTime() - tick.observedAt.getTime()) / 60000).toFixed(1)),
+        jupiterImpactPct: exitPricing.jupiterImpactPct,
+        cpImpactPct: exitPricing.cpImpactPct,
+      },
+    });
+
+    await recordPaperFill({
+      positionId: pos.id,
+      mintAddress: pos.mintAddress,
+      strategy: pos.strategy,
+      side: "SELL",
+      solAmount: solProceeds,
+      priceT0Usd: tick.priceUsd,
+      liquidityUsd: tick.liquidityUsd,
+      jupiterQuotedImpactPct: exitPricing.jupiterImpactPct,
+      cpModeledImpactPct: exitPricing.cpImpactPct,
+      fillOk: true,
+      notes: `${decision.action} (${exitPricing.source}): sold ${decision.sellPctOfOriginal}%`,
+    });
+
+    if (decision.closesPosition) {
+      await closeOpenOrdersForPosition(pos.id);
+    }
+
+    const emoji =
+      decision.action === "PARTIAL_TP"
+        ? "💰"
+        : decision.action === "LIQ_DRAIN_EXIT"
+          ? "🚨"
+          : decision.action === "MOMENTUM_EXHAUSTION"
+            ? "🎯"
+            : decision.action === "TRAIL_STOP"
+              ? "🔒"
+              : decision.action === "HARD_STOP"
+                ? "🛑"
+                : "⏱️";
+
+    console.log(
+      `[bot-3] ${emoji} Pos #${pos.id} (${pos.symbol} | ${pos.strategy}) -> ${decision.action} | Sold ${decision.sellPctOfOriginal}% | Proceeds: ${solProceeds} SOL (${exitPricing.source}, CP=${exitPricing.cpImpactPct}%) | ${decision.reason}`
+    );
+
+    const statusLine = decision.closesPosition
+      ? `• *FINAL NET PnL:* ${netPnlSol >= 0 ? "+" : ""}${netPnlSol.toFixed(4)} SOL (${netPnlPct >= 0 ? "+" : ""}${netPnlPct.toFixed(1)}%)`
+      : `• *Remaining Open:* ${newRemainingPct}% | *Realized So Far:* ${totalRealizedSol.toFixed(4)} SOL`;
+
+    await publishAlert(
+      `${emoji} *BOT 3 ${decision.action}* — *${pos.symbol}* (#${pos.id} \`${pos.strategy}\`)\n` +
+        `• *Action:* Sold ${decision.sellPctOfOriginal}% @ $${tick.priceUsd.toPrecision(4)} (${exitPricing.source})\n` +
+        `• *Reason:* ${decision.reason}\n` +
+        `${statusLine}`
+    );
+  }
+}
+
+async function runExecQueueLoop(stopSignal: { stopped: boolean }): Promise<void> {
+  const blockingRedis = new Redis(config.redisUrl);
+  blockingRedis.on("error", (err) => console.warn("[bot-3:redis]", err.message));
+
+  while (!stopSignal.stopped) {
+    try {
+      const item = await blockingRedis.brpop("queue:exec", 5);
+      if (!item) continue;
+      const job = JSON.parse(item[1]) as ExecJobPayload;
+      await handleExecJob(job);
+    } catch (err) {
+      if (!stopSignal.stopped) {
+        console.warn("[bot-3] Exec queue error:", (err as Error).message);
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+  }
+  await blockingRedis.quit();
+}
+
+async function runWatcherLoop(stopSignal: { stopped: boolean }): Promise<void> {
+  while (!stopSignal.stopped) {
+    const t0 = Date.now();
+    try {
+      await runWatcherTick();
+    } catch (err) {
+      console.error("[bot-3] Watcher tick error:", (err as Error).message);
+    }
+    const elapsed = Date.now() - t0;
+    const delayMs = Math.max(200, config.watcherPollMs - elapsed);
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+}
+
+async function runCopyWalletLoop(stopSignal: { stopped: boolean }): Promise<void> {
+  const POLL_MS = 15000;
+  while (!stopSignal.stopped) {
+    try {
+      const wallets = await getWatchedWallets();
+      if (wallets.length > 0) {
+        for (const w of wallets) {
+          if (stopSignal.stopped) break;
+          try {
+            const scan = await scanWalletForNewBuys(w.walletAddress, w.lastSignature);
+            if (scan.latestSignature && scan.latestSignature !== w.lastSignature) {
+              await updateWatchedWalletCursor(w.chatId, w.walletAddress, scan.latestSignature);
+            } else if (!w.lastCheckedAt) {
+              await updateWatchedWalletCursor(w.chatId, w.walletAddress, scan.latestSignature);
+            }
+
+            for (const buy of scan.buys) {
+              const resolved = await resolveToken(buy.mint);
+              const sym = resolved?.symbol || buy.mint.slice(0, 6);
+              let copyNote = "Alert only";
+
+              if (w.copyBuyEnabled) {
+                if (!resolved) {
+                  copyNote = "Copy skipped (unresolvable token)";
+                } else {
+                  const report = await auditToken(resolved);
+                  if (!report.passed) {
+                    copyNote = `Copy blocked by Gatekeeper (${report.failures.slice(0, 2).join("; ") || "Failed audit"})`;
+                  } else if (await hasPositionForMint(buy.mint, "manual_tg")) {
+                    copyNote = "Copy skipped (already holding mint)";
+                  } else {
+                    const settings = await getBotSettings(w.chatId);
+                    const solAmt = Math.min(config.maxTradeSol, Math.max(0.01, w.copySolAmount));
+                    await pushToExecQueue({
+                      action: "BUY",
+                      mint: buy.mint,
+                      poolAddress: resolved.poolAddress,
+                      symbol: sym,
+                      venue: resolved.venue,
+                      strategy: "manual_tg",
+                      solAmount: solAmt,
+                      priceUsd: resolved.priceUsd,
+                      liquidityUsd: resolved.liquidityUsd,
+                      score: report.rugCheck.score ?? 100,
+                      rationale: `Copy wallet ${w.label} (${buy.signature.slice(0, 8)})`,
+                      enqueuedAt: new Date().toISOString(),
+                      slippageBps: settings.slippageBps,
+                      jitoTipSol: settings.jitoTipSol,
+                      chatId: w.chatId,
+                    });
+                    copyNote = `Queued copy buy (${solAmt} SOL)`;
+                  }
+                }
+              }
+
+              await publishAlert(
+                `🐋 *WALLET TRACKER* — *${w.label}*\n` +
+                  `• Bought *${sym}* (~${buy.solSpentApprox.toFixed(3)} SOL)\n` +
+                  `• Mint: \`${buy.mint}\`\n` +
+                  `• Action: ${copyNote}\n` +
+                  `• Tx: https://solscan.io/tx/${buy.signature}`
+              );
+            }
+          } catch (err) {
+            console.warn(`[bot-3:copy] Scan error for ${w.label}:`, (err as Error).message);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[bot-3:copy] Loop error:", (err as Error).message);
+    }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+}
+
+async function main(): Promise<void> {
+  console.log(
+    `[bot-3] Starting Execution & Dual-Track Smart Exit Watcher (mode=${config.executionMode}, poll=${config.watcherPollMs / 1000}s, maxTokens=${config.maxConcurrentPositions})...`
+  );
+  const stopSignal = { stopped: false };
+
+  const shutdown = async () => {
+    console.log("[bot-3] Shutting down...");
+    stopSignal.stopped = true;
+    await closeConnections();
+    process.exit(0);
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
+  await Promise.all([
+    runExecQueueLoop(stopSignal),
+    runWatcherLoop(stopSignal),
+    runCopyWalletLoop(stopSignal),
+  ]);
+}
+
+main().catch((err) => {
+  console.error("[bot-3] Fatal error:", err);
+  process.exit(1);
+});

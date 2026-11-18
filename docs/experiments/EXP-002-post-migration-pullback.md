@@ -10,7 +10,7 @@
 Tokens that migrate from a Pump.fun bonding curve to an AMM pool, draw down 40-70% from their post-migration peak, and then show stabilising volume and momentum recovery, earn a higher 6h net return than matched same-age tokens from the same migration cohort that do not show that pattern.
 
 ## Universe
-Tokens with a recorded Pump.fun-to-AMM migration event (Raydium / PumpSwap), passing the Gatekeeper at trigger time, with liquidity at least $50k (provisional). Setup must occur within 6h of migration. One trade per token.
+Tokens with a recorded Pump.fun-to-AMM migration event (Raydium / PumpSwap), passing the Gatekeeper at trigger time, with liquidity at least $12k (calibrated from Stage 1 live migration data; Pump.fun curves typically migrate with ~$12k–$15k initial pool liquidity). Setup must occur within 6h of migration. One trade per token.
 
 ## Setup and trigger (all must hold on a closed 5-minute bar)
 1. **Peak:** the highest 1-minute close since migration.
@@ -37,7 +37,7 @@ A token from the same migration cohort (migrated within ±2h of the signal token
 | RSI | period 14, cross above 35, 5-min bars |
 | Setup window | within 6h of migration |
 | Primary horizon | 6h |
-| Min liquidity | $50k (provisional) |
+| Min liquidity | $12k (calibrated from migration cohort) |
 
 ## Risks specific to this experiment
 - **Parameter-count temptation:** the thresholds above come from folklore, not measurement. They are frozen as-is; if they fail, other thresholds need a new experiment, not an edit.

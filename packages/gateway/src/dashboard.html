@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Trading OS</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #fff);
+    --fg: var(--tg-theme-text-color, #111);
+    --hint: var(--tg-theme-hint-color, #6b7280);
+    --card: var(--tg-theme-secondary-bg-color, #f3f4f6);
+    --up: #16a34a; --down: #dc2626;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px 16px 32px; background: var(--bg); color: var(--fg);
+         font: 15px/1.4 -apple-system, system-ui, sans-serif; }
+  h1 { font-size: 18px; margin: 4px 0 2px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--hint); margin: 20px 0 8px; }
+  .sub { color: var(--hint); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .stat, .pos { background: var(--card); border-radius: 12px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 18px; }
+  .stat span { color: var(--hint); font-size: 12px; }
+  .pos { margin-bottom: 8px; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .sym { font-weight: 600; }
+  .big { font-size: 20px; font-weight: 700; }
+  .meta { color: var(--hint); font-size: 12px; margin-top: 4px; }
+  .bar { height: 4px; border-radius: 2px; background: rgba(127,127,127,.25); margin-top: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--up); }
+  .up { color: var(--up); } .down { color: var(--down); }
+  .tabs { display: flex; gap: 6px; margin: 14px 0 6px; }
+  .tabs button { flex: 1; padding: 8px; border: 0; border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; font-weight: 600; }
+  .tabs button.on { background: var(--tg-theme-button-color, #2563eb); color: var(--tg-theme-button-text-color, #fff); }
+  select { width: 100%; margin-top: 12px; padding: 8px 10px; border: 0; border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; }
+  .warn { color: var(--down); }
+  .note { color: var(--hint); font-size: 12px; margin: 4px 0 0; }
+  .empty, .err { color: var(--hint); padding: 16px 0; text-align: center; }
+  .err { color: var(--down); }
+  .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .btn { padding: 5px 10px; border: 0; border-radius: 8px; background: rgba(127,127,127,.18); color: var(--fg); font: 12px/1.2 inherit; font-weight: 600; cursor: pointer; }
+  .btn.primary { background: var(--tg-theme-button-color, #2563eb); color: var(--tg-theme-button-text-color, #fff); }
+  .btn.danger { background: rgba(220,38,38,.16); color: var(--down); }
+  .toast { font-size: 12px; color: var(--up); margin-top: 4px; min-height: 16px; }
+</style>
+</head>
+<body>
+  <h1>Trading OS <span id="mode" class="sub"></span></h1>
+  <div class="sub" id="updated">Loading…</div>
+  <div class="toast" id="toast"></div>
+
+  <select id="cohort" aria-label="Cohort"></select>
+  <div class="note" id="cohortNote"></div>
+
+  <div class="tabs" id="tabs">
+    <button data-arm="managed" class="on">Managed</button>
+    <button data-arm="control">Control</button>
+  </div>
+  <div class="note" id="note"></div>
+
+  <h2>Portfolio</h2>
+  <div class="grid" id="stats"></div>
+
+  <h2 id="openTitle">Open positions</h2>
+  <div id="open"></div>
+
+  <h2 id="ordersTitle">Open limit orders</h2>
+  <div id="orders"></div>
+
+  <h2 id="watchTitle">Watchlist</h2>
+  <div id="watchlist"></div>
+
+  <h2>Quick settings</h2>
+  <div id="settingsBox"></div>
+
+  <h2>Recently closed</h2>
+  <div id="recent"></div>
+
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+
+const $ = (id) => document.getElementById(id);
+const sign = (n) => (n >= 0 ? "+" : "") + n.toFixed(1) + "%";
+const cls = (n) => (n >= 0 ? "up" : "down");
+const usd = (v) => v >= 1e6 ? "$" + (v/1e6).toFixed(2) + "M" : v >= 1e3 ? "$" + (v/1e3).toFixed(1) + "k" : "$" + v.toFixed(0);
+const age = (iso) => {
+  const m = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000));
+  return m < 60 ? m + "m" : Math.floor(m / 60) + "h " + (m % 60) + "m";
+};
+
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v; else e[k] = v;   // textContent only; never innerHTML
+  }
+  for (const k of kids) if (k) e.append(k);
+  return e;
+}
+
+const NOTES = {
+  managed: "5-layer managed exits: -15% hard stop, trailing stop, take-profits, 6h max hold.",
+  control: "Experiment baseline: NO stops, NO take-profits, fixed 6h time exit. Large losses here are expected by design.",
+};
+let currentArm = "managed";
+let lastData = null;
+let selectedCohort = null; // null = server default (active cohort)
+$("cohort").addEventListener("change", (e) => { selectedCohort = e.target.value; load(); });
+$("tabs").addEventListener("click", (e) => {
+  const arm = e.target.dataset && e.target.dataset.arm;
+  if (!arm) return;
+  currentArm = arm;
+  for (const b of $("tabs").children) b.classList.toggle("on", b.dataset.arm === arm);
+  if (lastData) render(lastData);
+});
+
+async function postAction(payload) {
+  try {
+    const initData = tg ? tg.initData : "";
+    const r = await fetch("/api/action", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "tma " + initData,
+      },
+      body: JSON.stringify(payload),
+    });
+    const res = await r.json();
+    if (!r.ok || res.error) throw new Error(res.error || ("HTTP " + r.status));
+    $("toast").className = "toast";
+    $("toast").textContent = "Action applied (" + payload.action + ")";
+    await load();
+  } catch (e) {
+    $("toast").className = "toast err";
+    $("toast").textContent = e.message;
+  }
+}
+
+function render(d) {
+  lastData = d;
+  $("mode").textContent = "· " + d.mode.toUpperCase();
+  $("updated").textContent = "Updated " + new Date(d.ts).toLocaleTimeString() + " · refreshes every 5s";
+  $("note").textContent = NOTES[currentArm];
+
+  // Rebuild options only when the list changes, so an open dropdown isn't reset by the 5s refresh.
+  const sel = $("cohort");
+  if (sel.dataset.sig !== d.cohorts.join("|")) {
+    sel.replaceChildren(...d.cohorts.map((c) => el("option", { value: c, textContent: "Cohort: " + c })));
+    sel.dataset.sig = d.cohorts.join("|");
+  }
+  sel.value = d.cohort;
+  const legacy = d.cohort.startsWith("v0");
+  $("cohortNote").className = "note" + (legacy ? " warn" : "");
+  $("cohortNote").textContent = legacy
+    ? "Pre-fix data: overnight sleep over-holds and wake-time/Dex pricing. Exit and PnL results here are not valid for judging the strategy."
+    : "";
+  const a = d.arms[currentArm];
+  const openList = a.open;
+  const recentList = a.recent;
+
+  const s = a.summary;
+  const winRate = s.closedCount ? (s.winCount / s.closedCount * 100).toFixed(0) + "%" : "–";
+  const stat = (label, value, c = "") => el("div", { class: "stat" }, el("b", { class: c, textContent: value }), el("span", { textContent: label }));
+  $("stats").replaceChildren(
+    stat("Open", s.openCount + " / " + d.maxConcurrent),
+    stat("Deployed", s.totalDeployedSol.toFixed(3) + " SOL"),
+    stat("Realized PnL", (s.realizedPnlSol >= 0 ? "+" : "") + s.realizedPnlSol.toFixed(4) + " SOL", cls(s.realizedPnlSol)),
+    stat("24h PnL", (s.dailyRealizedPnlSol >= 0 ? "+" : "") + s.dailyRealizedPnlSol.toFixed(4) + " SOL", cls(s.dailyRealizedPnlSol)),
+    stat("Win rate", winRate + " (" + s.winCount + "W/" + s.lossCount + "L)"),
+    stat("Closed", String(s.closedCount)),
+  );
+
+  $("openTitle").textContent = "Open positions (" + openList.length + ")";
+  $("open").replaceChildren(...(openList.length ? openList.map((p) => {
+    const flags = [p.tp1Taken ? "TP1 ✅" : "", p.tp2Taken ? "TP2 ✅" : ""].filter(Boolean).join(" ");
+    const actionRow = currentArm === "control"
+      ? el("div", { class: "meta", textContent: "🔒 Control arm locked (PROTOCOL.md 6h hold)" })
+      : el("div", { class: "actions" },
+          el("button", { class: "btn", textContent: "Sell 25%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 25 }) }),
+          el("button", { class: "btn", textContent: "Sell 50%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 50 }) }),
+          el("button", { class: "btn danger", textContent: "Sell 100%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 100 }) }));
+
+    return el("div", { class: "pos" },
+      el("div", { class: "row" },
+        el("span", { class: "sym", textContent: "#" + p.id + " " + p.symbol }),
+        el("span", { class: "big " + cls(p.gainPct), textContent: sign(p.gainPct) })),
+      el("div", { class: "meta", textContent:
+        p.strategy + " · " + p.mode.toUpperCase() + " · " + p.entrySol + " SOL · held " + age(p.openedAt) }),
+      el("div", { class: "meta", textContent:
+        "Peak " + sign(p.peakPct) + " · Liq " + usd(p.lastLiquidityUsd) + " · Rem " + p.remainingPct + "% " + flags }),
+      el("div", { class: "bar" }, el("i", { style: "width:" + Math.max(0, Math.min(100, p.remainingPct)) + "%" })),
+      actionRow);
+  }) : [el("div", { class: "empty", textContent: "No open positions" })]));
+
+  const orders = d.orders || [];
+  $("ordersTitle").textContent = "Open limit orders (" + orders.length + ")";
+  $("orders").replaceChildren(...(orders.length ? orders.map((o) =>
+    el("div", { class: "pos" },
+      el("div", { class: "row" },
+        el("span", { class: "sym", textContent: "#" + o.id + " " + o.orderType + " · " + o.symbol }),
+        el("span", { textContent: "$" + Number(o.targetPriceUsd).toPrecision(4) })),
+      el("div", { class: "actions" },
+        el("button", { class: "btn danger", textContent: "Cancel Order", onclick: () => postAction({ action: "cancel_order", orderId: o.id }) })))
+  ) : [el("div", { class: "empty", textContent: "No open limit orders" })]));
+
+  const wl = d.watchlist || [];
+  $("watchTitle").textContent = "Watchlist (" + wl.length + ")";
+  $("watchlist").replaceChildren(...(wl.length ? wl.map((w) =>
+    el("div", { class: "pos" },
+      el("div", { class: "row" },
+        el("span", { class: "sym", textContent: w.symbol }),
+        el("span", { class: "meta", textContent: "Added @ $" + Number(w.addedPriceUsd).toPrecision(4) })),
+      el("div", { class: "actions" },
+        el("button", { class: "btn danger", textContent: "Unwatch", onclick: () => postAction({ action: "unwatch", mint: w.mintAddress }) })))
+  ) : [el("div", { class: "empty", textContent: "Watchlist empty" })]));
+
+  const cfg = d.settings;
+  $("settingsBox").replaceChildren(cfg
+    ? el("div", { class: "pos" },
+        el("div", { class: "meta", textContent:
+          "Slippage: " + (cfg.slippageBps / 100).toFixed(2) + "% · Tip: " + cfg.jitoTipSol + " SOL · Auto-Buy: " + (cfg.autoBuyEnabled ? "ON (" + cfg.autoBuySol + " SOL)" : "OFF") }),
+        el("div", { class: "actions" },
+          el("button", {
+            class: "btn " + (cfg.autoBuyEnabled ? "primary" : ""),
+            textContent: cfg.autoBuyEnabled ? "Auto-Buy: ON" : "Auto-Buy: OFF",
+            onclick: () => postAction({ action: "update_settings", settings: { autoBuyEnabled: !cfg.autoBuyEnabled } })
+          }),
+          el("button", { class: "btn", textContent: "Slip 1%", onclick: () => postAction({ action: "update_settings", settings: { slippageBps: 100 } }) }),
+          el("button", { class: "btn", textContent: "Slip 2%", onclick: () => postAction({ action: "update_settings", settings: { slippageBps: 200 } }) }),
+          el("button", { class: "btn", textContent: "Slip Max", onclick: () => postAction({ action: "update_settings", settings: { slippageBps: d.maxSlippageBps || 250 } }) })))
+    : el("div", { class: "empty", textContent: "Settings unavailable" }));
+
+  $("recent").replaceChildren(...(recentList.length ? recentList.map((r) => {
+    const pnl = r.net_pnl_pct;
+    return el("div", { class: "pos" },
+      el("div", { class: "row" },
+        el("span", { class: "sym", textContent: "#" + r.id + " " + (r.symbol || "?") }),
+        el("span", { class: pnl == null ? "" : cls(pnl), textContent: pnl == null ? "–" : sign(pnl) })),
+      el("div", { class: "meta", textContent: (r.exit_reason || "closed") + " · " + r.strategy + " · " + r.entry_sol + " SOL" }));
+  }) : [el("div", { class: "empty", textContent: "None yet" })]));
+}
+
+async function load() {
+  try {
+    const initData = tg ? tg.initData : "";
+    const q = selectedCohort ? "?cohort=" + encodeURIComponent(selectedCohort) : "";
+    const r = await fetch("/api/dashboard" + q, { headers: { Authorization: "tma " + initData } });
+    if (r.status === 401) throw new Error("Not authorised. Open this from your Telegram bot (/dash).");
+    if (!r.ok) throw new Error("Server error " + r.status);
+    render(await r.json());
+  } catch (e) {
+    $("updated").replaceChildren(el("span", { class: "err", textContent: e.message }));
+  }
+}
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>

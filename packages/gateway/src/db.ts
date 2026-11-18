@@ -1,0 +1,1087 @@
+import pg from "pg";
+import { Redis } from "ioredis";
+import { config } from "./config.js";
+import type { ResolvedToken } from "./parser.js";
+import type { LiveMarketTick, OpenPositionState } from "./exit_analyzer.js";
+
+const { Pool } = pg;
+
+export const dbPool = new Pool({
+  connectionString: config.databaseUrl,
+  max: 5,
+});
+
+export const redis = new Redis(config.redisUrl, {
+  lazyConnect: true,
+  maxRetriesPerRequest: 2,
+});
+
+redis.on("error", (err) => {
+  console.warn("[redis] connection warning:", err.message);
+});
+
+export interface DbTokenHistory {
+  isTracked: boolean;
+  status: string | null;
+  migratedAt: Date | null;
+  snapshotCount: number;
+  firstPriceUsd: number | null;
+  maxPriceUsd: number | null;
+  lastPriceUsd: number | null;
+  drawdownFromPeakPct: number | null;
+  everPassedGatekeeper: boolean;
+}
+
+export interface SystemStatus {
+  totalSnapshots: number;
+  intervalsRecorded: number;
+  latestSnapshotAt: Date | null;
+  totalTrackedTokens: number;
+  realMigrations: number;
+  activelyTracking: number;
+  gatekeeperQualifiedTokens: number;
+}
+
+export async function recordManualSocialEvent(
+  chatId: string,
+  externalId: string,
+  textContent: string,
+  rawPayload: Record<string, unknown>
+): Promise<void> {
+  const sql = `
+    INSERT INTO raw_social_events (
+      source, channel_or_sub, external_id, event_timestamp, raw_payload, text_content, author_id
+    )
+    VALUES ('telegram_manual', $1, $2, NOW(), $3::jsonb, $4, $1)
+    ON CONFLICT (source, external_id) DO NOTHING;
+  `;
+  await dbPool.query(sql, [chatId, externalId, JSON.stringify(rawPayload), textContent]);
+}
+
+export async function trackTokenInRecorder(token: ResolvedToken): Promise<boolean> {
+  const now = new Date();
+  const stopAt = new Date(now.getTime() + 6 * 60 * 60 * 1000); // 6h observation window
+  const sql = `
+    INSERT INTO tracked_tokens (
+      mint_address, pool_address, venue, symbol, name,
+      migrated_at, stop_tracking_at, status, initial_liquidity_usd, metadata
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, 'tracking', $8, $9::jsonb)
+    ON CONFLICT (mint_address) DO NOTHING
+    RETURNING mint_address;
+  `;
+  const res = await dbPool.query(sql, [
+    token.mint,
+    token.poolAddress || token.mint,
+    token.venue,
+    token.symbol,
+    token.name,
+    token.pairCreatedAt || now,
+    stopAt,
+    token.liquidityUsd,
+    JSON.stringify({ source: "telegram_gateway", inputAddress: token.inputAddress }),
+  ]);
+  return (res.rowCount || 0) > 0;
+}
+
+export async function getTokenHistoryFromDb(mint: string): Promise<DbTokenHistory> {
+  const trackedRes = await dbPool.query(
+    `SELECT status, migrated_at FROM tracked_tokens WHERE mint_address = $1`,
+    [mint]
+  );
+
+  const snapRes = await dbPool.query(
+    `
+    SELECT
+      count(*)::int AS snap_count,
+      (array_agg(price_usd ORDER BY snapshot_at ASC))[1]::float AS first_price,
+      max(price_usd)::float AS max_price,
+      (array_agg(price_usd ORDER BY snapshot_at DESC))[1]::float AS last_price,
+      bool_or(gatekeeper_passed) AS ever_passed_gk
+    FROM token_snapshots
+    WHERE mint_address = $1
+    `,
+    [mint]
+  );
+
+  const tracked = trackedRes.rows[0];
+  const snap = snapRes.rows[0];
+  const maxP = snap?.max_price ?? null;
+  const lastP = snap?.last_price ?? null;
+  const drawdown =
+    maxP && maxP > 0 && lastP !== null ? ((maxP - lastP) / maxP) * 100 : null;
+
+  return {
+    isTracked: Boolean(tracked),
+    status: tracked?.status ?? null,
+    migratedAt: tracked?.migrated_at ?? null,
+    snapshotCount: snap?.snap_count || 0,
+    firstPriceUsd: snap?.first_price ?? null,
+    maxPriceUsd: maxP,
+    lastPriceUsd: lastP,
+    drawdownFromPeakPct: drawdown,
+    everPassedGatekeeper: Boolean(snap?.ever_passed_gk),
+  };
+}
+
+export async function getSystemStatus(): Promise<SystemStatus> {
+  const [snapRes, tokRes, gkRes] = await Promise.all([
+    dbPool.query(`
+      SELECT
+        count(*)::int AS total_snapshots,
+        count(DISTINCT snapshot_at)::int AS intervals_recorded,
+        max(snapshot_at) AS latest_snapshot
+      FROM token_snapshots
+    `),
+    dbPool.query(`
+      SELECT
+        count(*)::int AS total_tracked,
+        count(*) FILTER (WHERE metadata->>'bootstrap' IS NULL)::int AS real_migrations,
+        count(*) FILTER (WHERE status = 'tracking')::int AS actively_tracking
+      FROM tracked_tokens
+    `),
+    dbPool.query(`
+      SELECT count(DISTINCT mint_address)::int AS gk_qualified
+      FROM token_snapshots
+      WHERE gatekeeper_passed = TRUE
+    `),
+  ]);
+
+  return {
+    totalSnapshots: snapRes.rows[0]?.total_snapshots || 0,
+    intervalsRecorded: snapRes.rows[0]?.intervals_recorded || 0,
+    latestSnapshotAt: snapRes.rows[0]?.latest_snapshot || null,
+    totalTrackedTokens: tokRes.rows[0]?.total_tracked || 0,
+    realMigrations: tokRes.rows[0]?.real_migrations || 0,
+    activelyTracking: tokRes.rows[0]?.actively_tracking || 0,
+    gatekeeperQualifiedTokens: gkRes.rows[0]?.gk_qualified || 0,
+  };
+}
+
+/**
+ * Dual-queue priority enqueue: manual operator events always jump ahead
+ * of automated firehose jobs via `BRPOP queue:vet:priority queue:vet:normal`.
+ */
+export async function pushToPriorityQueue(payload: Record<string, unknown>): Promise<void> {
+  try {
+    if (redis.status === "wait") {
+      await redis.connect();
+    }
+    await redis.lpush("queue:vet:priority", JSON.stringify(payload));
+  } catch (err) {
+    console.warn("[redis] failed to push priority job:", (err as Error).message);
+  }
+}
+
+export interface ExecJobPayload {
+  action?: "BUY" | "SELL";
+  mint: string;
+  poolAddress: string | null;
+  symbol: string;
+  venue: string;
+  strategy: "exp-002" | "manual_tg";
+  solAmount: number;
+  priceUsd: number;
+  liquidityUsd: number;
+  score: number;
+  rationale: string;
+  enqueuedAt: string;
+  positionId?: number;
+  sellPct?: number;
+  slippageBps?: number;
+  jitoTipSol?: number;
+  chatId?: string;
+  sourceOrderId?: number;
+}
+
+export interface PortfolioSummary {
+  openCount: number;
+  closedCount: number;
+  winCount: number;
+  lossCount: number;
+  realizedPnlSol: number;
+  totalDeployedSol: number;
+  dailyRealizedPnlSol: number;
+}
+
+export async function pushToExecQueue(job: ExecJobPayload): Promise<void> {
+  try {
+    if (redis.status === "wait") await redis.connect();
+    await redis.lpush("queue:exec", JSON.stringify(job));
+  } catch (err) {
+    console.warn("[redis] failed to push exec job:", (err as Error).message);
+  }
+}
+
+export async function publishAlert(message: string): Promise<void> {
+  try {
+    if (redis.status === "wait") await redis.connect();
+    await redis.publish("trading_os:alerts", JSON.stringify({ message, ts: Date.now() }));
+  } catch (err) {
+    console.warn("[redis] failed to publish alert:", (err as Error).message);
+  }
+}
+
+export async function hasPositionForMint(mint: string, strategy?: string): Promise<boolean> {
+  if (strategy) {
+    const res = await dbPool.query(
+      `SELECT 1 FROM positions WHERE mint_address = $1 AND strategy = $2 LIMIT 1`,
+      [mint, strategy]
+    );
+    return (res.rowCount || 0) > 0;
+  }
+  const res = await dbPool.query(
+    `SELECT 1 FROM positions WHERE mint_address = $1 LIMIT 1`,
+    [mint]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+const POSITION_SELECT_COLS = `
+  id, mint_address, pool_address, symbol, venue, mode, strategy, status, opened_at,
+  entry_sol::float, remaining_pct::float, entry_price_usd::float, entry_liquidity_usd::float,
+  peak_price_usd::float, peak_liquidity_usd::float, last_price_usd::float, last_liquidity_usd::float,
+  tp1_taken, tp2_taken, realized_sol::float, raw_tokens_held::text
+`;
+
+function mapPositionRow(r: Record<string, unknown>): OpenPositionState & { status: string } {
+  const mintAddress = String(r.mint_address);
+  return {
+    id: Number(r.id),
+    mintAddress,
+    poolAddress: (r.pool_address as string | null) ?? null,
+    symbol: (r.symbol as string) || mintAddress.slice(0, 8),
+    venue: (r.venue as string) || "unknown",
+    mode: (r.mode as "paper" | "live") || "paper",
+    strategy: String(r.strategy),
+    status: String(r.status || "open"),
+    openedAt: new Date(String(r.opened_at)),
+    entrySol: Number(r.entry_sol),
+    remainingPct: Number(r.remaining_pct),
+    entryPriceUsd: Number(r.entry_price_usd),
+    entryLiquidityUsd: Number(r.entry_liquidity_usd),
+    peakPriceUsd: Number(r.peak_price_usd),
+    peakLiquidityUsd: Number(r.peak_liquidity_usd),
+    lastPriceUsd: Number(r.last_price_usd),
+    lastLiquidityUsd: Number(r.last_liquidity_usd),
+    tp1Taken: Boolean(r.tp1_taken),
+    tp2Taken: Boolean(r.tp2_taken),
+    realizedSol: Number(r.realized_sol),
+    rawTokensHeld: (r.raw_tokens_held as string | null) ?? null,
+  };
+}
+
+export async function getOpenPositions(): Promise<OpenPositionState[]> {
+  const res = await dbPool.query(
+    `SELECT ${POSITION_SELECT_COLS} FROM positions WHERE status = 'open' ORDER BY opened_at ASC`
+  );
+  return res.rows.map((r) => mapPositionRow(r));
+}
+
+export async function getPositionById(
+  id: number
+): Promise<(OpenPositionState & { status: string }) | null> {
+  const res = await dbPool.query(
+    `SELECT ${POSITION_SELECT_COLS} FROM positions WHERE id = $1 LIMIT 1`,
+    [id]
+  );
+  if (res.rows.length === 0) return null;
+  return mapPositionRow(res.rows[0]);
+}
+
+export async function openPosition(params: {
+  mintAddress: string;
+  poolAddress: string | null;
+  symbol: string;
+  venue: string;
+  mode: "paper" | "live";
+  strategy: string;
+  entrySol: number;
+  entryPriceUsd: number;
+  entryLiquidityUsd: number;
+  rawTokensHeld?: string | null;
+  reason: string;
+  metrics?: Record<string, unknown>;
+  cohort?: string;
+}): Promise<number> {
+  const res = await dbPool.query(
+    `
+    INSERT INTO positions (
+      mint_address, pool_address, symbol, venue, mode, strategy, status,
+      entry_sol, remaining_pct, entry_price_usd, entry_liquidity_usd,
+      peak_price_usd, peak_liquidity_usd, last_price_usd, last_liquidity_usd,
+      raw_tokens_held, cohort
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, 100.0, $8, $9, $8, $9, $8, $9, $10, $11)
+    RETURNING id
+    `,
+    [
+      params.mintAddress,
+      params.poolAddress,
+      params.symbol,
+      params.venue,
+      params.mode,
+      params.strategy,
+      params.entrySol,
+      params.entryPriceUsd,
+      params.entryLiquidityUsd,
+      params.rawTokensHeld && /^\d+$/.test(params.rawTokensHeld) ? params.rawTokensHeld : null,
+      params.cohort ?? config.cohort,
+    ]
+  );
+
+  const posId = Number(res.rows[0].id);
+
+  await dbPool.query(
+    `
+    INSERT INTO position_events (position_id, event_type, sold_pct, price_usd, liquidity_usd, sol_value, reason, metrics)
+    VALUES ($1, 'OPEN', 0, $2, $3, $4, $5, $6::jsonb)
+    `,
+    [
+      posId,
+      params.entryPriceUsd,
+      params.entryLiquidityUsd,
+      params.entrySol,
+      params.reason,
+      JSON.stringify(params.metrics || {}),
+    ]
+  );
+
+  return posId;
+}
+
+export async function recordPaperFill(params: {
+  positionId: number | null;
+  mintAddress: string;
+  strategy: string;
+  side: "BUY" | "SELL";
+  solAmount: number;
+  priceT0Usd: number;
+  liquidityUsd: number;
+  jupiterQuotedImpactPct: number | null;
+  cpModeledImpactPct: number;
+  fillOk: boolean;
+  notes?: string;
+}): Promise<number> {
+  const res = await dbPool.query(
+    `
+    INSERT INTO paper_fills (
+      position_id, mint_address, strategy, side, sol_amount,
+      price_t0_usd, liquidity_usd, jupiter_quoted_impact_pct, cp_modeled_impact_pct,
+      fill_ok, notes
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    RETURNING id
+    `,
+    [
+      params.positionId,
+      params.mintAddress,
+      params.strategy,
+      params.side,
+      params.solAmount,
+      params.priceT0Usd,
+      params.liquidityUsd,
+      params.jupiterQuotedImpactPct,
+      params.cpModeledImpactPct,
+      params.fillOk,
+      params.notes || null,
+    ]
+  );
+  return Number(res.rows[0].id);
+}
+
+export async function updatePaperFillLatency(
+  fillId: number,
+  horizon: "5s" | "15s",
+  priceUsd: number,
+  priceT0Usd: number
+): Promise<void> {
+  const driftPct =
+    priceT0Usd > 0 ? Number((((priceUsd - priceT0Usd) / priceT0Usd) * 100).toFixed(4)) : null;
+  if (horizon === "5s") {
+    await dbPool.query(
+      `UPDATE paper_fills SET price_t5s_usd = $2, latency_drift_5s_pct = $3 WHERE id = $1`,
+      [fillId, priceUsd, driftPct]
+    );
+  } else {
+    await dbPool.query(
+      `UPDATE paper_fills SET price_t15s_usd = $2, latency_drift_15s_pct = $3 WHERE id = $1`,
+      [fillId, priceUsd, driftPct]
+    );
+  }
+}
+
+/**
+ * Recorder snapshots for a mint after `since`, oldest first. Used to replay exit logic over a
+ * window the watcher missed (laptop sleep, process stall). Rows are returned as LiveMarketTicks.
+ */
+export async function getSnapshotTicksSince(
+  mint: string,
+  since: Date
+): Promise<LiveMarketTick[]> {
+  const res = await dbPool.query(
+    `
+    SELECT snapshot_at, price_usd::float, liquidity_usd::float, volume_5m_usd::float,
+           buys_5m, sells_5m
+    FROM token_snapshots
+    WHERE mint_address = $1 AND snapshot_at > $2
+    ORDER BY snapshot_at ASC
+    LIMIT 5000
+    `,
+    [mint, since]
+  );
+  return res.rows.map((r) => ({
+    priceUsd: Number(r.price_usd || 0),
+    liquidityUsd: Number(r.liquidity_usd || 0),
+    volume5mUsd: Number(r.volume_5m_usd || 0),
+    buys5m: Number(r.buys_5m || 0),
+    sells5m: Number(r.sells_5m || 0),
+    priceChange5mPct: 0,
+    observedAt: new Date(r.snapshot_at),
+    priceSource: "snapshot_replay" as const,
+  }));
+}
+
+export async function updatePositionTick(
+  posId: number,
+  priceUsd: number,
+  liquidityUsd: number,
+  peakPriceUsd: number,
+  peakLiquidityUsd: number
+): Promise<void> {
+  await dbPool.query(
+    `
+    UPDATE positions
+    SET last_price_usd = $2,
+        last_liquidity_usd = $3,
+        peak_price_usd = $4,
+        peak_liquidity_usd = $5
+    WHERE id = $1
+    `,
+    [posId, priceUsd, liquidityUsd, peakPriceUsd, peakLiquidityUsd]
+  );
+}
+
+export async function recordPositionExit(params: {
+  posId: number;
+  eventType: string;
+  soldPctOfOriginal: number;
+  newRemainingPct: number;
+  closesPosition: boolean;
+  markTp1?: boolean;
+  markTp2?: boolean;
+  priceUsd: number;
+  liquidityUsd: number;
+  peakPriceUsd: number;
+  peakLiquidityUsd: number;
+  solProceeds: number;
+  totalRealizedSol: number;
+  entrySol: number;
+  reason: string;
+  metrics?: Record<string, unknown>;
+}): Promise<void> {
+  const netPnlPct =
+    params.closesPosition && params.entrySol > 0
+      ? Number((((params.totalRealizedSol - params.entrySol) / params.entrySol) * 100).toFixed(2))
+      : null;
+
+  await dbPool.query(
+    `
+    UPDATE positions
+    SET remaining_pct = $2,
+        status = CASE WHEN $3 THEN 'closed' ELSE status END,
+        closed_at = CASE WHEN $3 THEN NOW() ELSE closed_at END,
+        tp1_taken = tp1_taken OR $4,
+        tp2_taken = tp2_taken OR $5,
+        last_price_usd = $6,
+        last_liquidity_usd = $7,
+        peak_price_usd = $8,
+        peak_liquidity_usd = $9,
+        realized_sol = $10,
+        net_pnl_pct = COALESCE($11, net_pnl_pct),
+        exit_reason = CASE WHEN $3 THEN $12 ELSE exit_reason END,
+        exit_metrics = CASE WHEN $3 THEN $13::jsonb ELSE exit_metrics END
+    WHERE id = $1
+    `,
+    [
+      params.posId,
+      Math.max(0, params.newRemainingPct),
+      params.closesPosition,
+      Boolean(params.markTp1),
+      Boolean(params.markTp2),
+      params.priceUsd,
+      params.liquidityUsd,
+      params.peakPriceUsd,
+      params.peakLiquidityUsd,
+      params.totalRealizedSol,
+      netPnlPct,
+      params.eventType,
+      JSON.stringify(params.metrics || {}),
+    ]
+  );
+
+  await dbPool.query(
+    `
+    INSERT INTO position_events (position_id, event_type, sold_pct, price_usd, liquidity_usd, sol_value, reason, metrics)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+    `,
+    [
+      params.posId,
+      params.eventType,
+      params.soldPctOfOriginal,
+      params.priceUsd,
+      params.liquidityUsd,
+      params.solProceeds,
+      params.reason,
+      JSON.stringify(params.metrics || {}),
+    ]
+  );
+}
+
+export async function getPortfolioSummary(): Promise<PortfolioSummary> {
+  const res = await dbPool.query(`
+    SELECT
+      count(*) FILTER (WHERE status = 'open')::int AS open_count,
+      count(*) FILTER (WHERE status = 'closed')::int AS closed_count,
+      count(*) FILTER (WHERE status = 'closed' AND realized_sol > entry_sol)::int AS win_count,
+      count(*) FILTER (WHERE status = 'closed' AND realized_sol <= entry_sol)::int AS loss_count,
+      COALESCE(SUM(realized_sol - entry_sol) FILTER (WHERE status = 'closed'), 0)::float AS realized_pnl_sol,
+      COALESCE(SUM(entry_sol) FILTER (WHERE status = 'open'), 0)::float AS total_deployed_sol,
+      COALESCE(SUM(realized_sol - entry_sol) FILTER (WHERE status = 'closed' AND closed_at >= NOW() - INTERVAL '24 hours'), 0)::float AS daily_realized_pnl_sol
+    FROM positions
+  `);
+  const r = res.rows[0];
+  return {
+    openCount: r.open_count || 0,
+    closedCount: r.closed_count || 0,
+    winCount: r.win_count || 0,
+    lossCount: r.loss_count || 0,
+    realizedPnlSol: r.realized_pnl_sol || 0,
+    totalDeployedSol: r.total_deployed_sol || 0,
+    dailyRealizedPnlSol: r.daily_realized_pnl_sol || 0,
+  };
+}
+
+export interface BotSettings {
+  chatId: string;
+  buyPresetsSol: number[];
+  sellPresetsPct: number[];
+  slippageBps: number;
+  jitoTipSol: number;
+  autoBuyEnabled: boolean;
+  autoBuySol: number;
+  defaultTpPct: number | null;
+  defaultSlPct: number | null;
+  updatedAt: string;
+}
+
+export type LimitOrderType = "BUY_DIP" | "TAKE_PROFIT" | "STOP_LOSS";
+export type LimitOrderStatus = "open" | "triggered" | "filled" | "cancelled" | "failed";
+
+export interface LimitOrder {
+  id: number;
+  chatId: string;
+  mintAddress: string;
+  poolAddress: string | null;
+  symbol: string;
+  venue: string;
+  orderType: LimitOrderType;
+  targetPriceUsd: number;
+  solAmount: number | null;
+  sellPct: number | null;
+  positionId: number | null;
+  slippageBps: number;
+  status: LimitOrderStatus;
+  createdAt: string;
+  expiresAt: string | null;
+  triggeredAt: string | null;
+  notes: string | null;
+}
+
+export interface WatchlistItem {
+  chatId: string;
+  mintAddress: string;
+  symbol: string;
+  poolAddress: string | null;
+  venue: string;
+  alertAboveUsd: number | null;
+  alertBelowUsd: number | null;
+  alertOnGkPass: boolean;
+  addedPriceUsd: number;
+  createdAt: string;
+  lastAlertedAt: string | null;
+}
+
+export interface WatchedWallet {
+  chatId: string;
+  walletAddress: string;
+  label: string;
+  copyBuyEnabled: boolean;
+  copySolAmount: number;
+  lastSignature: string | null;
+  lastCheckedAt: string | null;
+  createdAt: string;
+}
+
+export function defaultBotSettings(chatId: string): BotSettings {
+  return {
+    chatId,
+    buyPresetsSol: [0.05, 0.1, 0.25, 0.5].filter((v) => v <= config.maxTradeSol),
+    sellPresetsPct: [25, 50, 100],
+    slippageBps: config.maxSlippageBps,
+    jitoTipSol: config.jitoTipSol,
+    autoBuyEnabled: false,
+    autoBuySol: Math.min(config.defaultAutoTradeSol, config.maxTradeSol),
+    defaultTpPct: null,
+    defaultSlPct: null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Pure clamping helper enforcing docs/RULES.md risk ceilings on per-chat settings.
+ */
+export function clampBotSettings(
+  chatId: string,
+  partial: Partial<BotSettings>,
+  base?: BotSettings
+): BotSettings {
+  const cur = base ?? defaultBotSettings(chatId);
+
+  const buyPresetsSol = Array.isArray(partial.buyPresetsSol)
+    ? partial.buyPresetsSol
+        .map(Number)
+        .filter((n) => Number.isFinite(n) && n > 0 && n <= config.maxTradeSol)
+        .slice(0, 6)
+    : cur.buyPresetsSol;
+
+  const sellPresetsPct = Array.isArray(partial.sellPresetsPct)
+    ? partial.sellPresetsPct
+        .map((n) => Math.round(Number(n)))
+        .filter((n) => Number.isFinite(n) && n >= 1 && n <= 100)
+        .slice(0, 4)
+    : cur.sellPresetsPct;
+
+  const slippageBps =
+    partial.slippageBps !== undefined
+      ? Math.min(config.maxSlippageBps, Math.max(10, Math.round(Number(partial.slippageBps) || cur.slippageBps)))
+      : cur.slippageBps;
+
+  const jitoTipSol =
+    partial.jitoTipSol !== undefined
+      ? Math.min(0.05, Math.max(0, Number(partial.jitoTipSol) || 0))
+      : cur.jitoTipSol;
+
+  const autoBuySol =
+    partial.autoBuySol !== undefined
+      ? Math.min(config.maxTradeSol, Math.max(0.005, Number(partial.autoBuySol) || cur.autoBuySol))
+      : cur.autoBuySol;
+
+  const defaultTpPct =
+    partial.defaultTpPct === null
+      ? null
+      : partial.defaultTpPct !== undefined
+        ? Math.min(5000, Math.max(5, Number(partial.defaultTpPct)))
+        : cur.defaultTpPct;
+
+  const defaultSlPct =
+    partial.defaultSlPct === null
+      ? null
+      : partial.defaultSlPct !== undefined
+        ? Math.min(95, Math.max(5, Math.abs(Number(partial.defaultSlPct))))
+        : cur.defaultSlPct;
+
+  return {
+    chatId,
+    buyPresetsSol: buyPresetsSol.length > 0 ? buyPresetsSol : cur.buyPresetsSol,
+    sellPresetsPct: sellPresetsPct.length > 0 ? sellPresetsPct : cur.sellPresetsPct,
+    slippageBps,
+    jitoTipSol,
+    autoBuyEnabled: partial.autoBuyEnabled ?? cur.autoBuyEnabled,
+    autoBuySol,
+    defaultTpPct: defaultTpPct !== null && Number.isFinite(defaultTpPct) ? defaultTpPct : null,
+    defaultSlPct: defaultSlPct !== null && Number.isFinite(defaultSlPct) ? defaultSlPct : null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function mapSettingsRow(r: Record<string, unknown>): BotSettings {
+  const chatId = String(r.chat_id);
+  const rawBuys = Array.isArray(r.buy_presets_sol) ? r.buy_presets_sol.map(Number) : [0.05, 0.1, 0.25, 0.5];
+  const rawSells = Array.isArray(r.sell_presets_pct) ? r.sell_presets_pct.map(Number) : [25, 50, 100];
+  return clampBotSettings(chatId, {
+    buyPresetsSol: rawBuys,
+    sellPresetsPct: rawSells,
+    slippageBps: Number(r.slippage_bps),
+    jitoTipSol: Number(r.jito_tip_sol),
+    autoBuyEnabled: Boolean(r.auto_buy_enabled),
+    autoBuySol: Number(r.auto_buy_sol),
+    defaultTpPct: r.default_tp_pct !== null && r.default_tp_pct !== undefined ? Number(r.default_tp_pct) : null,
+    defaultSlPct: r.default_sl_pct !== null && r.default_sl_pct !== undefined ? Number(r.default_sl_pct) : null,
+    updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date().toISOString(),
+  });
+}
+
+export async function getBotSettings(chatId: string): Promise<BotSettings> {
+  const res = await dbPool.query(`SELECT * FROM bot_settings WHERE chat_id = $1 LIMIT 1`, [chatId]);
+  if (res.rows.length > 0) {
+    return mapSettingsRow(res.rows[0]);
+  }
+  const defaults = defaultBotSettings(chatId);
+  await dbPool.query(
+    `
+    INSERT INTO bot_settings (
+      chat_id, buy_presets_sol, sell_presets_pct, slippage_bps, jito_tip_sol,
+      auto_buy_enabled, auto_buy_sol, default_tp_pct, default_sl_pct
+    ) VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT (chat_id) DO NOTHING
+    `,
+    [
+      defaults.chatId,
+      JSON.stringify(defaults.buyPresetsSol),
+      JSON.stringify(defaults.sellPresetsPct),
+      defaults.slippageBps,
+      defaults.jitoTipSol,
+      defaults.autoBuyEnabled,
+      defaults.autoBuySol,
+      defaults.defaultTpPct,
+      defaults.defaultSlPct,
+    ]
+  );
+  return defaults;
+}
+
+export async function updateBotSettings(
+  chatId: string,
+  partial: Partial<BotSettings>
+): Promise<BotSettings> {
+  const current = await getBotSettings(chatId);
+  const next = clampBotSettings(chatId, partial, current);
+  const res = await dbPool.query(
+    `
+    INSERT INTO bot_settings (
+      chat_id, buy_presets_sol, sell_presets_pct, slippage_bps, jito_tip_sol,
+      auto_buy_enabled, auto_buy_sol, default_tp_pct, default_sl_pct, updated_at
+    ) VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, $6, $7, $8, $9, NOW())
+    ON CONFLICT (chat_id) DO UPDATE SET
+      buy_presets_sol = EXCLUDED.buy_presets_sol,
+      sell_presets_pct = EXCLUDED.sell_presets_pct,
+      slippage_bps = EXCLUDED.slippage_bps,
+      jito_tip_sol = EXCLUDED.jito_tip_sol,
+      auto_buy_enabled = EXCLUDED.auto_buy_enabled,
+      auto_buy_sol = EXCLUDED.auto_buy_sol,
+      default_tp_pct = EXCLUDED.default_tp_pct,
+      default_sl_pct = EXCLUDED.default_sl_pct,
+      updated_at = NOW()
+    RETURNING *
+    `,
+    [
+      next.chatId,
+      JSON.stringify(next.buyPresetsSol),
+      JSON.stringify(next.sellPresetsPct),
+      next.slippageBps,
+      next.jitoTipSol,
+      next.autoBuyEnabled,
+      next.autoBuySol,
+      next.defaultTpPct,
+      next.defaultSlPct,
+    ]
+  );
+  return mapSettingsRow(res.rows[0]);
+}
+
+function mapLimitOrderRow(r: Record<string, unknown>): LimitOrder {
+  return {
+    id: Number(r.id),
+    chatId: String(r.chat_id),
+    mintAddress: String(r.mint_address),
+    poolAddress: (r.pool_address as string | null) ?? null,
+    symbol: String(r.symbol),
+    venue: String(r.venue || "unknown"),
+    orderType: r.order_type as LimitOrderType,
+    targetPriceUsd: Number(r.target_price_usd),
+    solAmount: r.sol_amount !== null && r.sol_amount !== undefined ? Number(r.sol_amount) : null,
+    sellPct: r.sell_pct !== null && r.sell_pct !== undefined ? Number(r.sell_pct) : null,
+    positionId: r.position_id !== null && r.position_id !== undefined ? Number(r.position_id) : null,
+    slippageBps: Number(r.slippage_bps),
+    status: r.status as LimitOrderStatus,
+    createdAt: new Date(String(r.created_at)).toISOString(),
+    expiresAt: r.expires_at ? new Date(String(r.expires_at)).toISOString() : null,
+    triggeredAt: r.triggered_at ? new Date(String(r.triggered_at)).toISOString() : null,
+    notes: (r.notes as string | null) ?? null,
+  };
+}
+
+export async function createLimitOrder(params: {
+  chatId: string;
+  mintAddress: string;
+  poolAddress?: string | null;
+  symbol: string;
+  venue?: string;
+  orderType: LimitOrderType;
+  targetPriceUsd: number;
+  solAmount?: number | null;
+  sellPct?: number | null;
+  positionId?: number | null;
+  slippageBps?: number;
+  expiresAt?: Date | null;
+  notes?: string | null;
+}): Promise<LimitOrder> {
+  if (!Number.isFinite(params.targetPriceUsd) || params.targetPriceUsd <= 0) {
+    throw new Error("targetPriceUsd must be a positive finite number");
+  }
+  const slippageBps = Math.min(
+    config.maxSlippageBps,
+    Math.max(10, Math.round(params.slippageBps ?? config.maxSlippageBps))
+  );
+  const solAmount =
+    params.orderType === "BUY_DIP"
+      ? Math.min(config.maxTradeSol, Math.max(0.005, Number(params.solAmount ?? 0.1)))
+      : null;
+  const sellPct =
+    params.orderType !== "BUY_DIP"
+      ? Math.min(100, Math.max(1, Number(params.sellPct ?? 100)))
+      : null;
+
+  const res = await dbPool.query(
+    `
+    INSERT INTO limit_orders (
+      chat_id, mint_address, pool_address, symbol, venue, order_type,
+      target_price_usd, sol_amount, sell_pct, position_id, slippage_bps, expires_at, notes
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    RETURNING *
+    `,
+    [
+      params.chatId,
+      params.mintAddress,
+      params.poolAddress ?? null,
+      params.symbol.slice(0, 32),
+      params.venue ?? "unknown",
+      params.orderType,
+      params.targetPriceUsd,
+      solAmount,
+      sellPct,
+      params.positionId ?? null,
+      slippageBps,
+      params.expiresAt ?? null,
+      params.notes ?? null,
+    ]
+  );
+  return mapLimitOrderRow(res.rows[0]);
+}
+
+export async function getOpenLimitOrders(chatId?: string): Promise<LimitOrder[]> {
+  const res = chatId
+    ? await dbPool.query(
+        `
+        SELECT * FROM limit_orders
+        WHERE status = 'open' AND chat_id = $1 AND (expires_at IS NULL OR expires_at > NOW())
+        ORDER BY created_at DESC
+        `,
+        [chatId]
+      )
+    : await dbPool.query(
+        `
+        SELECT * FROM limit_orders
+        WHERE status = 'open' AND (expires_at IS NULL OR expires_at > NOW())
+        ORDER BY created_at ASC
+        `
+      );
+  return res.rows.map(mapLimitOrderRow);
+}
+
+export async function cancelLimitOrder(id: number, chatId?: string): Promise<boolean> {
+  const res = chatId
+    ? await dbPool.query(
+        `UPDATE limit_orders SET status = 'cancelled' WHERE id = $1 AND chat_id = $2 AND status = 'open'`,
+        [id, chatId]
+      )
+    : await dbPool.query(
+        `UPDATE limit_orders SET status = 'cancelled' WHERE id = $1 AND status = 'open'`,
+        [id]
+      );
+  return (res.rowCount || 0) > 0;
+}
+
+export async function updateLimitOrderStatus(
+  id: number,
+  status: LimitOrderStatus,
+  notes?: string
+): Promise<void> {
+  await dbPool.query(
+    `
+    UPDATE limit_orders
+    SET status = $2::varchar,
+        triggered_at = CASE WHEN $2 IN ('triggered', 'filled', 'failed') AND triggered_at IS NULL THEN NOW() ELSE triggered_at END,
+        notes = COALESCE($3, notes)
+    WHERE id = $1
+    `,
+    [id, status, notes ?? null]
+  );
+}
+
+function mapWatchlistRow(r: Record<string, unknown>): WatchlistItem {
+  return {
+    chatId: String(r.chat_id),
+    mintAddress: String(r.mint_address),
+    symbol: String(r.symbol),
+    poolAddress: (r.pool_address as string | null) ?? null,
+    venue: String(r.venue || "unknown"),
+    alertAboveUsd: r.alert_above_usd !== null && r.alert_above_usd !== undefined ? Number(r.alert_above_usd) : null,
+    alertBelowUsd: r.alert_below_usd !== null && r.alert_below_usd !== undefined ? Number(r.alert_below_usd) : null,
+    alertOnGkPass: Boolean(r.alert_on_gk_pass),
+    addedPriceUsd: Number(r.added_price_usd || 0),
+    createdAt: new Date(String(r.created_at)).toISOString(),
+    lastAlertedAt: r.last_alerted_at ? new Date(String(r.last_alerted_at)).toISOString() : null,
+  };
+}
+
+export async function upsertWatchlistItem(params: {
+  chatId: string;
+  mintAddress: string;
+  symbol: string;
+  poolAddress?: string | null;
+  venue?: string;
+  alertAboveUsd?: number | null;
+  alertBelowUsd?: number | null;
+  alertOnGkPass?: boolean;
+  addedPriceUsd?: number;
+}): Promise<WatchlistItem> {
+  const res = await dbPool.query(
+    `
+    INSERT INTO token_watchlist (
+      chat_id, mint_address, symbol, pool_address, venue,
+      alert_above_usd, alert_below_usd, alert_on_gk_pass, added_price_usd
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT (chat_id, mint_address) DO UPDATE SET
+      symbol = EXCLUDED.symbol,
+      pool_address = COALESCE(EXCLUDED.pool_address, token_watchlist.pool_address),
+      venue = COALESCE(EXCLUDED.venue, token_watchlist.venue),
+      alert_above_usd = COALESCE(EXCLUDED.alert_above_usd, token_watchlist.alert_above_usd),
+      alert_below_usd = COALESCE(EXCLUDED.alert_below_usd, token_watchlist.alert_below_usd),
+      alert_on_gk_pass = COALESCE(EXCLUDED.alert_on_gk_pass, token_watchlist.alert_on_gk_pass)
+    RETURNING *
+    `,
+    [
+      params.chatId,
+      params.mintAddress,
+      params.symbol.slice(0, 32),
+      params.poolAddress ?? null,
+      params.venue ?? "unknown",
+      params.alertAboveUsd ?? null,
+      params.alertBelowUsd ?? null,
+      params.alertOnGkPass ?? false,
+      params.addedPriceUsd ?? 0,
+    ]
+  );
+  return mapWatchlistRow(res.rows[0]);
+}
+
+export async function getWatchlist(chatId?: string): Promise<WatchlistItem[]> {
+  const res = chatId
+    ? await dbPool.query(`SELECT * FROM token_watchlist WHERE chat_id = $1 ORDER BY created_at DESC`, [chatId])
+    : await dbPool.query(`SELECT * FROM token_watchlist ORDER BY created_at DESC`);
+  return res.rows.map(mapWatchlistRow);
+}
+
+export async function removeWatchlistItem(chatId: string, mintAddress: string): Promise<boolean> {
+  const res = await dbPool.query(
+    `DELETE FROM token_watchlist WHERE chat_id = $1 AND mint_address = $2`,
+    [chatId, mintAddress]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+export async function touchWatchlistAlert(chatId: string, mintAddress: string): Promise<void> {
+  await dbPool.query(
+    `UPDATE token_watchlist SET last_alerted_at = NOW() WHERE chat_id = $1 AND mint_address = $2`,
+    [chatId, mintAddress]
+  );
+}
+
+function mapWatchedWalletRow(r: Record<string, unknown>): WatchedWallet {
+  return {
+    chatId: String(r.chat_id),
+    walletAddress: String(r.wallet_address),
+    label: String(r.label),
+    copyBuyEnabled: Boolean(r.copy_buy_enabled),
+    copySolAmount: Number(r.copy_sol_amount),
+    lastSignature: (r.last_signature as string | null) ?? null,
+    lastCheckedAt: r.last_checked_at ? new Date(String(r.last_checked_at)).toISOString() : null,
+    createdAt: new Date(String(r.created_at)).toISOString(),
+  };
+}
+
+export async function upsertWatchedWallet(params: {
+  chatId: string;
+  walletAddress: string;
+  label: string;
+  copyBuyEnabled?: boolean;
+  copySolAmount?: number;
+  lastSignature?: string | null;
+}): Promise<WatchedWallet> {
+  const clampedSol = Math.min(config.maxTradeSol, Math.max(0.01, params.copySolAmount ?? 0.1));
+  const res = await dbPool.query(
+    `
+    INSERT INTO watched_wallets (
+      chat_id, wallet_address, label, copy_buy_enabled, copy_sol_amount, last_signature
+    )
+    VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (chat_id, wallet_address) DO UPDATE SET
+      label = EXCLUDED.label,
+      copy_buy_enabled = EXCLUDED.copy_buy_enabled,
+      copy_sol_amount = EXCLUDED.copy_sol_amount,
+      last_signature = COALESCE(watched_wallets.last_signature, EXCLUDED.last_signature)
+    RETURNING *
+    `,
+    [
+      params.chatId,
+      params.walletAddress,
+      params.label.slice(0, 64),
+      params.copyBuyEnabled ?? false,
+      clampedSol,
+      params.lastSignature ?? null,
+    ]
+  );
+  return mapWatchedWalletRow(res.rows[0]);
+}
+
+export async function getWatchedWallets(chatId?: string): Promise<WatchedWallet[]> {
+  const res = chatId
+    ? await dbPool.query(`SELECT * FROM watched_wallets WHERE chat_id = $1 ORDER BY created_at DESC`, [chatId])
+    : await dbPool.query(`SELECT * FROM watched_wallets ORDER BY created_at DESC`);
+  return res.rows.map(mapWatchedWalletRow);
+}
+
+export async function removeWatchedWallet(chatId: string, walletAddress: string): Promise<boolean> {
+  const res = await dbPool.query(
+    `DELETE FROM watched_wallets WHERE chat_id = $1 AND wallet_address = $2`,
+    [chatId, walletAddress]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+export async function updateWatchedWalletCursor(
+  chatId: string,
+  walletAddress: string,
+  lastSignature: string | null
+): Promise<void> {
+  await dbPool.query(
+    `
+    UPDATE watched_wallets
+    SET last_signature = COALESCE($3, last_signature),
+        last_checked_at = NOW()
+    WHERE chat_id = $1 AND wallet_address = $2
+    `,
+    [chatId, walletAddress, lastSignature]
+  );
+}
+
+export async function closeConnections(): Promise<void> {
+  await dbPool.end();
+  if (redis.status === "ready") {
+    await redis.quit();
+  }
+}
