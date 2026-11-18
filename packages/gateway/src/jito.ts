@@ -5,6 +5,8 @@ import {
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { config } from "./config.js";
+import { solanaConnection } from "./gatekeeper.js";
+import { getWalletBalances } from "./wallet.js";
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
 
@@ -61,6 +63,42 @@ export interface SellExecutionResult {
 export interface ExecutionOverrides {
   slippageBps?: number;
   jitoTipSol?: number;
+  /** Emergency exits (rug/liquidity drain) skip the price-impact abort: getting out beats a clean fill. */
+  ignoreImpactCap?: boolean;
+}
+
+/**
+ * Polls RPC until the signature is confirmed/finalized, errors, or the timeout elapses.
+ * A Jito bundle id only proves acceptance by the block engine, not that the tx landed.
+ */
+async function waitForLanding(signature: string, timeoutMs = 45_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const { value } = await solanaConnection.getSignatureStatuses([signature], {
+        searchTransactionHistory: true,
+      });
+      const st = value[0];
+      if (st) {
+        if (st.err) throw new Error(`Transaction failed on-chain: ${JSON.stringify(st.err)}`);
+        if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") return;
+      }
+    } catch (err) {
+      if ((err as Error).message.startsWith("Transaction failed on-chain")) throw err;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  throw new Error(`Bundle not confirmed within ${Math.round(timeoutMs / 1000)}s (tx ${signature}); treated as not landed.`);
+}
+
+async function rawBalanceOf(mint: string): Promise<bigint | null> {
+  try {
+    const snap = await getWalletBalances(null, [mint]);
+    if (!snap) return null;
+    return BigInt(snap.tokens.find((t) => t.mint === mint)?.rawAmount ?? "0");
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -366,13 +404,21 @@ export async function executeBuyOrder(
   }
 
   try {
+    const preBal = await rawBalanceOf(outputMint);
     const { bundleId, signature } = await submitJupiterJitoSwap(quote, jitoTipSol);
+    await waitForLanding(signature);
+    // Use the real balance change, not the quote estimate, so later sells size correctly.
+    let tokensOut = quote.outAmount;
+    const postBal = await rawBalanceOf(outputMint);
+    if (preBal !== null && postBal !== null && postBal > preBal) {
+      tokensOut = (postBal - preBal).toString();
+    }
     return {
       mode: "live",
       ok: true,
       mint: outputMint,
       solAmount,
-      estimatedTokensOut: quote.outAmount,
+      estimatedTokensOut: tokensOut,
       priceImpactPct,
       jitoTipSol,
       bundleId,
@@ -442,7 +488,7 @@ export async function executeSellOrder(
   const solOut = Number(quote.outAmount || 0) / LAMPORTS_PER_SOL;
   const priceImpactPct = Number(quote.priceImpactPct || 0) * 100;
   const maxImpactPct = slippageBps / 100;
-  if (priceImpactPct > maxImpactPct) {
+  if (priceImpactPct > maxImpactPct && !overrides?.ignoreImpactCap) {
     return {
       mode: config.executionMode,
       ok: false,
@@ -482,6 +528,7 @@ export async function executeSellOrder(
 
   try {
     const { bundleId, signature } = await submitJupiterJitoSwap(quote, jitoTipSol);
+    await waitForLanding(signature);
     return {
       mode: "live",
       ok: true,

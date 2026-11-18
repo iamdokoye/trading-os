@@ -138,8 +138,9 @@ export async function scanWalletForNewBuys(
   }
 
   const buys: DetectedWalletBuy[] = [];
-  // Evaluate oldest-to-newest (cap to 4 txs per poll to respect public RPC rate limits)
-  for (const sig of newSigs.slice(0, 4).reverse()) {
+  // Evaluate oldest-to-newest. newSigs is already bounded by the signature page size (8), so no
+  // buy is skipped while the cursor advances past it.
+  for (const sig of [...newSigs].reverse()) {
     try {
       const tx = await solanaConnection.getParsedTransaction(sig, {
         maxSupportedTransactionVersion: 0,
@@ -153,6 +154,18 @@ export async function scanWalletForNewBuys(
         ownerIdx >= 0 && tx.meta.preBalances[ownerIdx] !== undefined && tx.meta.postBalances[ownerIdx] !== undefined
           ? Math.max(0, (tx.meta.preBalances[ownerIdx] - tx.meta.postBalances[ownerIdx]) / LAMPORTS_PER_SOL)
           : 0;
+
+      // Wrapped-SOL outflow counts as SOL spent (swaps often fund from a wSOL account).
+      let wsolSpent = 0;
+      for (const tb of tx.meta.preTokenBalances ?? []) {
+        if (tb.owner === walletAddress && tb.mint === SOL_MINT) wsolSpent += Number(tb.uiTokenAmount.uiAmount ?? 0);
+      }
+      for (const tb of tx.meta.postTokenBalances ?? []) {
+        if (tb.owner === walletAddress && tb.mint === SOL_MINT) wsolSpent -= Number(tb.uiTokenAmount.uiAmount ?? 0);
+      }
+      const spentSol = Math.max(solSpentApprox, wsolSpent);
+      // A real buy pays SOL; token receipts with no SOL outflow (airdrops/transfers) are ignored.
+      if (spentSol < 0.001) continue;
 
       const preMap = new Map<string, { raw: bigint; decimals: number }>();
       for (const tb of tx.meta.preTokenBalances ?? []) {
@@ -183,7 +196,7 @@ export async function scanWalletForNewBuys(
             mint,
             rawTokenDelta: delta.toString(),
             uiTokenDelta: Number(delta) / 10 ** post.decimals,
-            solSpentApprox,
+            solSpentApprox: spentSol,
             blockTime: tx.blockTime ?? null,
           });
         }

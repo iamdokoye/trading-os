@@ -11,6 +11,7 @@
     "dev": "tsx watch src/bot.ts",
     "test": "tsx src/test.ts",
     "test:unit": "tsx src/test_exit_timing.ts",
+    "test:tg": "tsx src/test_tg.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

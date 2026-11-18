@@ -32,11 +32,20 @@ export interface DexPairSummary {
   priceUsd?: string;
   liquidity?: { usd?: number; base?: number; quote?: number };
   fdv?: number;
-  volume?: { h1?: number; h24?: number; m5?: number };
-  txns?: { m5?: { buys?: number; sells?: number }; h1?: { buys?: number; sells?: number } };
-  priceChange?: { m5?: number; h1?: number; h24?: number };
+  marketCap?: number;
+  volume?: { h1?: number; h6?: number; h24?: number; m5?: number };
+  txns?: {
+    m5?: { buys?: number; sells?: number };
+    h1?: { buys?: number; sells?: number };
+    h24?: { buys?: number; sells?: number };
+  };
+  priceChange?: { m5?: number; h1?: number; h6?: number; h24?: number };
   pairCreatedAt?: number;
   url?: string;
+  info?: {
+    websites?: Array<{ url?: string; label?: string }>;
+    socials?: Array<{ type?: string; url?: string }>;
+  };
 }
 
 export interface ResolvedToken {

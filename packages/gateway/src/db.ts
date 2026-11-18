@@ -562,6 +562,209 @@ export async function getPortfolioSummary(): Promise<PortfolioSummary> {
   };
 }
 
+export interface PnlWindow {
+  trades: number;
+  wins: number;
+  pnlSol: number;
+}
+
+export interface PnlBreakdown {
+  mode: "paper" | "live";
+  day: PnlWindow;
+  week: PnlWindow;
+  month: PnlWindow;
+  all: PnlWindow;
+  volumeSol: number;
+  bestSol: number | null;
+  worstSol: number | null;
+  avgHoldMin: number | null;
+}
+
+/** Realized PnL windows for closed positions in one execution mode (paper and live are never mixed). */
+export async function getPnlBreakdown(mode: "paper" | "live"): Promise<PnlBreakdown> {
+  const res = await dbPool.query(
+    `
+    SELECT
+      count(*) FILTER (WHERE closed_at >= NOW() - INTERVAL '24 hours')::int AS n_day,
+      count(*) FILTER (WHERE closed_at >= NOW() - INTERVAL '24 hours' AND realized_sol > entry_sol)::int AS w_day,
+      COALESCE(SUM(realized_sol - entry_sol) FILTER (WHERE closed_at >= NOW() - INTERVAL '24 hours'), 0)::float AS p_day,
+      count(*) FILTER (WHERE closed_at >= NOW() - INTERVAL '7 days')::int AS n_week,
+      count(*) FILTER (WHERE closed_at >= NOW() - INTERVAL '7 days' AND realized_sol > entry_sol)::int AS w_week,
+      COALESCE(SUM(realized_sol - entry_sol) FILTER (WHERE closed_at >= NOW() - INTERVAL '7 days'), 0)::float AS p_week,
+      count(*) FILTER (WHERE closed_at >= NOW() - INTERVAL '30 days')::int AS n_month,
+      count(*) FILTER (WHERE closed_at >= NOW() - INTERVAL '30 days' AND realized_sol > entry_sol)::int AS w_month,
+      COALESCE(SUM(realized_sol - entry_sol) FILTER (WHERE closed_at >= NOW() - INTERVAL '30 days'), 0)::float AS p_month,
+      count(*)::int AS n_all,
+      count(*) FILTER (WHERE realized_sol > entry_sol)::int AS w_all,
+      COALESCE(SUM(realized_sol - entry_sol), 0)::float AS p_all,
+      COALESCE(SUM(entry_sol), 0)::float AS volume,
+      MAX(realized_sol - entry_sol)::float AS best,
+      MIN(realized_sol - entry_sol)::float AS worst,
+      AVG(EXTRACT(EPOCH FROM (closed_at - opened_at)) / 60)::float AS avg_hold_min
+    FROM positions
+    WHERE status = 'closed' AND mode = $1
+    `,
+    [mode]
+  );
+  const r = res.rows[0] ?? {};
+  const w = (n: unknown, wins: unknown, pnl: unknown): PnlWindow => ({
+    trades: Number(n || 0),
+    wins: Number(wins || 0),
+    pnlSol: Number(pnl || 0),
+  });
+  return {
+    mode,
+    day: w(r.n_day, r.w_day, r.p_day),
+    week: w(r.n_week, r.w_week, r.p_week),
+    month: w(r.n_month, r.w_month, r.p_month),
+    all: w(r.n_all, r.w_all, r.p_all),
+    volumeSol: Number(r.volume || 0),
+    bestSol: r.best === null || r.best === undefined ? null : Number(r.best),
+    worstSol: r.worst === null || r.worst === undefined ? null : Number(r.worst),
+    avgHoldMin: r.avg_hold_min === null || r.avg_hold_min === undefined ? null : Number(r.avg_hold_min),
+  };
+}
+
+export interface ClosedTrade {
+  id: number;
+  symbol: string;
+  mintAddress: string;
+  strategy: string;
+  entrySol: number;
+  realizedSol: number;
+  pnlSol: number;
+  pnlPct: number;
+  exitReason: string | null;
+  openedAt: Date;
+  closedAt: Date;
+}
+
+export async function getClosedTrades(mode: "paper" | "live", limit = 10): Promise<ClosedTrade[]> {
+  const res = await dbPool.query(
+    `
+    SELECT id, symbol, mint_address, strategy, entry_sol::float, realized_sol::float,
+           exit_reason, opened_at, closed_at
+    FROM positions
+    WHERE status = 'closed' AND mode = $1 AND closed_at IS NOT NULL
+    ORDER BY closed_at DESC
+    LIMIT $2
+    `,
+    [mode, Math.min(50, Math.max(1, limit))]
+  );
+  return res.rows.map((r) => {
+    const entry = Number(r.entry_sol);
+    const realized = Number(r.realized_sol);
+    const pnl = realized - entry;
+    return {
+      id: Number(r.id),
+      symbol: (r.symbol as string) || String(r.mint_address).slice(0, 6),
+      mintAddress: String(r.mint_address),
+      strategy: String(r.strategy),
+      entrySol: entry,
+      realizedSol: realized,
+      pnlSol: pnl,
+      pnlPct: entry > 0 ? (pnl / entry) * 100 : 0,
+      exitReason: (r.exit_reason as string | null) ?? null,
+      openedAt: new Date(String(r.opened_at)),
+      closedAt: new Date(String(r.closed_at)),
+    };
+  });
+}
+
+export interface DiscoveryRow {
+  mint: string;
+  symbol: string;
+  venue: string;
+  priceUsd: number;
+  liquidityUsd: number;
+  fdvUsd: number;
+  volume5mUsd: number;
+  volume1hUsd: number;
+  buys5m: number;
+  sells5m: number;
+  gatekeeperPassed: boolean;
+  /** Price change vs ~1h ago, from our own recorder snapshots. null when no 1h-old snapshot exists. */
+  change1hPct: number | null;
+  migratedAt: Date;
+}
+
+/**
+ * Hot tokens from the recorder's own snapshots (migrated tokens only): ranked by 5m volume,
+ * optionally restricted to Gatekeeper-qualified tokens. This is our dataset, not the whole market.
+ */
+export async function getHotTokens(limit = 8, gatekeeperOnly = true): Promise<DiscoveryRow[]> {
+  const res = await dbPool.query(
+    `
+    WITH latest AS (
+      SELECT DISTINCT ON (mint_address)
+        mint_address, price_usd::float AS price, liquidity_usd::float AS liq, fdv_usd::float AS fdv,
+        volume_5m_usd::float AS v5, volume_1h_usd::float AS v1h, buys_5m, sells_5m, gatekeeper_passed
+      FROM token_snapshots
+      WHERE snapshot_at > NOW() - INTERVAL '10 minutes'
+      ORDER BY mint_address, snapshot_at DESC
+    ),
+    prev AS (
+      SELECT DISTINCT ON (mint_address) mint_address, price_usd::float AS price_prev
+      FROM token_snapshots
+      WHERE snapshot_at BETWEEN NOW() - INTERVAL '75 minutes' AND NOW() - INTERVAL '45 minutes'
+      ORDER BY mint_address, snapshot_at DESC
+    )
+    SELECT l.*, tt.symbol, tt.venue, tt.migrated_at, p.price_prev
+    FROM latest l
+    JOIN tracked_tokens tt ON tt.mint_address = l.mint_address
+    LEFT JOIN prev p ON p.mint_address = l.mint_address
+    WHERE ($2::boolean = FALSE OR l.gatekeeper_passed = TRUE)
+    ORDER BY l.v5 DESC NULLS LAST
+    LIMIT $1
+    `,
+    [Math.min(20, Math.max(1, limit)), gatekeeperOnly]
+  );
+  return res.rows.map(mapDiscoveryRow);
+}
+
+/** Most recent migrations the recorder caught, with their latest snapshot state. */
+export async function getRecentMigrations(limit = 8): Promise<DiscoveryRow[]> {
+  const res = await dbPool.query(
+    `
+    SELECT tt.mint_address, tt.symbol, tt.venue, tt.migrated_at,
+           s.price_usd::float AS price, s.liquidity_usd::float AS liq, s.fdv_usd::float AS fdv,
+           s.volume_5m_usd::float AS v5, s.volume_1h_usd::float AS v1h, s.buys_5m, s.sells_5m,
+           COALESCE(s.gatekeeper_passed, FALSE) AS gatekeeper_passed,
+           NULL::float AS price_prev
+    FROM tracked_tokens tt
+    LEFT JOIN LATERAL (
+      SELECT * FROM token_snapshots ts
+      WHERE ts.mint_address = tt.mint_address
+      ORDER BY ts.snapshot_at DESC LIMIT 1
+    ) s ON TRUE
+    ORDER BY tt.migrated_at DESC
+    LIMIT $1
+    `,
+    [Math.min(20, Math.max(1, limit))]
+  );
+  return res.rows.map(mapDiscoveryRow);
+}
+
+function mapDiscoveryRow(r: Record<string, unknown>): DiscoveryRow {
+  const price = Number(r.price || 0);
+  const prev = r.price_prev === null || r.price_prev === undefined ? null : Number(r.price_prev);
+  return {
+    mint: String(r.mint_address),
+    symbol: (r.symbol as string) || String(r.mint_address).slice(0, 6),
+    venue: String(r.venue || "unknown"),
+    priceUsd: price,
+    liquidityUsd: Number(r.liq || 0),
+    fdvUsd: Number(r.fdv || 0),
+    volume5mUsd: Number(r.v5 || 0),
+    volume1hUsd: Number(r.v1h || 0),
+    buys5m: Number(r.buys_5m || 0),
+    sells5m: Number(r.sells_5m || 0),
+    gatekeeperPassed: Boolean(r.gatekeeper_passed),
+    change1hPct: prev && prev > 0 && price > 0 ? ((price - prev) / prev) * 100 : null,
+    migratedAt: new Date(String(r.migrated_at)),
+  };
+}
+
 export interface BotSettings {
   chatId: string;
   buyPresetsSol: number[];

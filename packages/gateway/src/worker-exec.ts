@@ -91,7 +91,13 @@ async function calculateRealisticExitSol(
   source: "jupiter_live" | "jito_live" | "constant_product";
   liveError?: string;
 }> {
-  if (pos.entryPriceUsd <= 0 || exitPriceUsd <= 0 || exitLiquidityUsd <= 0) {
+  // A live position must still attempt a real sell on emergencies even if market data reads zero
+  // (the data may be stale/missing); only paper positions can be priced as a total loss here.
+  const liveAttemptPossible = pos.mode === "live" && allowLiveQuote && Boolean(pos.rawTokensHeld);
+  if (
+    pos.entryPriceUsd <= 0 ||
+    ((exitPriceUsd <= 0 || exitLiquidityUsd <= 0) && !(liveAttemptPossible && isEmergency))
+  ) {
     return { netSol: 0, jupiterImpactPct: null, cpImpactPct: 100, source: "constant_product" };
   }
 
@@ -105,7 +111,7 @@ async function calculateRealisticExitSol(
   const tipSol = overrides?.jitoTipSol ?? config.jitoTipSol;
   const slipBps = Math.min(config.maxSlippageBps, Math.max(10, Math.round(overrides?.slippageBps ?? config.maxSlippageBps)));
 
-  if (pos.mode === "live" && allowLiveQuote && pos.rawTokensHeld && exitLiquidityUsd >= 500) {
+  if (liveAttemptPossible && pos.rawTokensHeld && (exitLiquidityUsd >= 500 || isEmergency)) {
     const rawTotal = BigInt(pos.rawTokensHeld);
     const sellBps = BigInt(Math.round(sellPctOfOriginal * 100));
     const rawSell = (rawTotal * sellBps) / BigInt(10000);
@@ -113,6 +119,7 @@ async function calculateRealisticExitSol(
       const liveRes = await executeSellOrder(pos.mintAddress, rawSell.toString(), {
         slippageBps: slipBps,
         jitoTipSol: tipSol,
+        ignoreImpactCap: isEmergency,
       });
       if (liveRes.ok) {
         const netSol = Math.max(0, Number((liveRes.solOut - liveRes.jitoTipSol).toFixed(6)));
@@ -172,60 +179,69 @@ async function calculateRealisticExitSol(
   };
 }
 
+const DEX_MAX_ADDRESSES = 30;
+const MISSING_TICKS_BEFORE_RUG = 3;
+const missingTickCount = new Map<string, number>();
+
 async function fetchLiveTicksForMints(mints: string[]): Promise<Map<string, LiveMarketTick>> {
   const ticks = new Map<string, LiveMarketTick>();
-  if (mints.length === 0) return ticks;
+  const unique = Array.from(new Set(mints));
+  if (unique.length === 0) return ticks;
 
-  const now = new Date();
-  const url = `https://api.dexscreener.com/latest/dex/tokens/${mints.join(",")}`;
+  for (let i = 0; i < unique.length; i += DEX_MAX_ADDRESSES) {
+    const chunk = unique.slice(i, i + DEX_MAX_ADDRESSES);
+    const now = new Date();
+    try {
+      const resp = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${chunk.join(",")}`, {
+        signal: AbortSignal.timeout(1800),
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) continue; // API trouble is not evidence of a rug: leave these mints without a tick
 
-  try {
-    const resp = await fetch(url, {
-      signal: AbortSignal.timeout(1800),
-      headers: { Accept: "application/json" },
-    });
-    if (!resp.ok) return ticks;
-
-    const data = (await resp.json()) as { pairs?: DexLivePair[] };
-    const bestByMint = new Map<string, DexLivePair>();
-
-    for (const p of data.pairs || []) {
-      if (p.chainId !== "solana") continue;
-      const mint = p.baseToken?.address;
-      if (!mint) continue;
-      const liq = Number(p.liquidity?.usd || 0);
-      const curr = bestByMint.get(mint);
-      if (!curr || liq > Number(curr.liquidity?.usd || 0)) {
-        bestByMint.set(mint, p);
+      const data = (await resp.json()) as { pairs?: DexLivePair[] };
+      const bestByMint = new Map<string, DexLivePair>();
+      for (const p of data.pairs || []) {
+        if (p.chainId !== "solana") continue;
+        const mint = p.baseToken?.address;
+        if (!mint) continue;
+        const liq = Number(p.liquidity?.usd || 0);
+        const curr = bestByMint.get(mint);
+        if (!curr || liq > Number(curr.liquidity?.usd || 0)) bestByMint.set(mint, p);
       }
-    }
 
-    for (const mint of mints) {
-      const p = bestByMint.get(mint);
-      if (p) {
-        ticks.set(mint, {
-          priceUsd: Number(p.priceUsd || 0),
-          liquidityUsd: Number(p.liquidity?.usd || 0),
-          volume5mUsd: Number(p.volume?.m5 || 0),
-          buys5m: Number(p.txns?.m5?.buys || 0),
-          sells5m: Number(p.txns?.m5?.sells || 0),
-          priceChange5mPct: Number(p.priceChange?.m5 || 0),
-          observedAt: now,
-        });
-      } else {
-        ticks.set(mint, {
-          priceUsd: 0,
-          liquidityUsd: 0,
-          volume5mUsd: 0,
-          buys5m: 0,
-          sells5m: 0,
-          priceChange5mPct: -100,
-          observedAt: now,
-        });
+      for (const mint of chunk) {
+        const p = bestByMint.get(mint);
+        if (p) {
+          missingTickCount.delete(mint);
+          ticks.set(mint, {
+            priceUsd: Number(p.priceUsd || 0),
+            liquidityUsd: Number(p.liquidity?.usd || 0),
+            volume5mUsd: Number(p.volume?.m5 || 0),
+            buys5m: Number(p.txns?.m5?.buys || 0),
+            sells5m: Number(p.txns?.m5?.sells || 0),
+            priceChange5mPct: Number(p.priceChange?.m5 || 0),
+            observedAt: now,
+          });
+        } else {
+          // Only treat a pair as gone (rug/delist) after several consecutive misses.
+          const misses = (missingTickCount.get(mint) ?? 0) + 1;
+          missingTickCount.set(mint, misses);
+          if (misses >= MISSING_TICKS_BEFORE_RUG) {
+            ticks.set(mint, {
+              priceUsd: 0,
+              liquidityUsd: 0,
+              volume5mUsd: 0,
+              buys5m: 0,
+              sells5m: 0,
+              priceChange5mPct: -100,
+              observedAt: now,
+            });
+          }
+        }
       }
+    } catch (err) {
+      console.warn("[bot-3] Live tick fetch error:", (err as Error).message);
     }
-  } catch (err) {
-    console.warn("[bot-3] Live tick fetch error:", (err as Error).message);
   }
 
   return ticks;
@@ -619,6 +635,9 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
 // are therefore marked off a live Jupiter sell quote of the remaining tokens (the realizable
 // value). DexScreener remains the fallback and the source of liquidity / order-flow data.
 const markCache = new Map<number, { at: number; priceUsd: number }>();
+const liveExitFailures = new Map<number, number>();
+const liveExitAlertAt = new Map<number, number>();
+const MAX_EMERGENCY_SELL_FAILS = 5;
 
 async function withJupiterMark(pos: OpenPositionState, tick: LiveMarketTick): Promise<LiveMarketTick> {
   const dexTick: LiveMarketTick = { ...tick, priceSource: "dexscreener" };
@@ -900,6 +919,32 @@ async function runWatcherTick(): Promise<void> {
       isEmergency,
       !isReplay // historical exits can't use a live quote: price them off the snapshot via the depth model
     );
+
+    if (exitPricing.liveError) {
+      // The real sell did not happen: keep the position open and retry next tick. Recording it as
+      // closed would hide tokens that are still in the wallet.
+      const fails = (liveExitFailures.get(pos.id) ?? 0) + 1;
+      liveExitFailures.set(pos.id, fails);
+      const writeOff = isEmergency && tick.liquidityUsd <= 0 && fails >= MAX_EMERGENCY_SELL_FAILS;
+      if (!writeOff) {
+        console.warn(
+          `[bot-3] LIVE exit failed for #${pos.id} ${pos.symbol} (${decision.action}, attempt ${fails}): ${exitPricing.liveError}`
+        );
+        const lastAlert = liveExitAlertAt.get(pos.id) ?? 0;
+        if (Date.now() - lastAlert > 60_000) {
+          liveExitAlertAt.set(pos.id, Date.now());
+          await publishAlert(
+            `⚠️ *LIVE EXIT FAILED* — *${pos.symbol}* (#${pos.id}) ${decision.action}\n• ${exitPricing.liveError}\n• Position stays OPEN; retrying.`
+          );
+        }
+        continue;
+      }
+      await publishAlert(
+        `☠️ *WRITE-OFF* — *${pos.symbol}* (#${pos.id}): liquidity is zero and ${fails} live sells failed. Recording total loss.`
+      );
+    }
+    liveExitFailures.delete(pos.id);
+    liveExitAlertAt.delete(pos.id);
 
     const solProceeds = exitPricing.netSol;
     const totalRealizedSol = Number((pos.realizedSol + solProceeds).toFixed(6));
