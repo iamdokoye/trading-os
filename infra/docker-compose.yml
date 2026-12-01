@@ -1,0 +1,187 @@
+# Full Trading OS Server Stack
+# Runs: PostgreSQL (pgvector) + Redis + Bot 1 (Recorder) + Bot 2 (Vetting) + Bot 3 (Exec/Watcher) + Telegram Gateway & Dashboard
+#
+# Usage (from repo root):
+#   docker compose -f infra/docker-compose.yml up -d --build
+#   docker compose -f infra/docker-compose.yml logs -f --tail=100
+#   docker compose -f infra/docker-compose.yml ps
+#   docker compose -f infra/docker-compose.yml down
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "25m"
+    max-file: "5"
+
+x-common-env: &common-env
+  DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-tradingos_password}@postgres:5432/${POSTGRES_DB:-trading_os}
+  REDIS_URL: redis://redis:6379/0
+  PUBLICNODE_RPC_URL: ${PUBLICNODE_RPC_URL:-https://solana-rpc.publicnode.com}
+  PUBLICNODE_API_KEY: ${PUBLICNODE_API_KEY:-}
+  PUBLICNODE_AUTH_HEADER: ${PUBLICNODE_AUTH_HEADER:-}
+  MIN_LIQUIDITY_USD: ${MIN_LIQUIDITY_USD:-12000}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-trading_os}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tradingos_password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-trading_os}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+
+  # Bot 1: Stage 1 Live Discovery, 15s Snapshots & GeckoTerminal OHLCV/Trades Collector
+  bot1-recorder:
+    build:
+      context: ..
+      dockerfile: infra/recorder/Dockerfile
+    command: ["python", "-m", "packages.recorder.run"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      <<: *common-env
+      SNAPSHOT_INTERVAL_SECONDS: ${SNAPSHOT_INTERVAL_SECONDS:-15}
+      TRACKING_DURATION_HOURS: ${TRACKING_DURATION_HOURS:-6}
+      GT_BASE_URL: ${GT_BASE_URL:-https://api.geckoterminal.com/api/v2}
+      GT_MAX_CALLS_PER_MIN: ${GT_MAX_CALLS_PER_MIN:-20}
+      GT_FAST_INTERVAL_SECONDS: ${GT_FAST_INTERVAL_SECONDS:-90}
+      GT_SLOW_INTERVAL_SECONDS: ${GT_SLOW_INTERVAL_SECONDS:-1200}
+      GT_FAST_CANDLE_LIMIT: ${GT_FAST_CANDLE_LIMIT:-5}
+      GT_SLOW_CANDLE_LIMIT: ${GT_SLOW_CANDLE_LIMIT:-45}
+      GT_TRADES_INTERVAL_SECONDS: ${GT_TRADES_INTERVAL_SECONDS:-120}
+    logging: *default-logging
+
+  # Bot 2: EXP-002 Signal Scanner, On-Chain Gatekeeper Vetting & Candidate Ranker
+  bot2-vet:
+    build:
+      context: ..
+      dockerfile: infra/gateway/Dockerfile
+    command: ["npm", "run", "bot:vet"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      <<: *common-env
+      COHORT: ${COHORT:-v1}
+      EXECUTION_MODE: ${EXECUTION_MODE:-paper}
+      DEFAULT_AUTO_TRADE_SOL: ${DEFAULT_AUTO_TRADE_SOL:-0.1}
+      VET_SCAN_MS: ${VET_SCAN_MS:-60000}
+    logging: *default-logging
+
+  # Bot 3: Dual-Track Paper / Jito Execution Engine & 2s 5-Layer Smart Exit Watcher
+  bot3-exec:
+    build:
+      context: ..
+      dockerfile: infra/gateway/Dockerfile
+    command: ["npm", "run", "bot:exec"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      <<: *common-env
+      COHORT: ${COHORT:-v1}
+      EXECUTION_MODE: ${EXECUTION_MODE:-paper}
+      WATCHER_POLL_MS: ${WATCHER_POLL_MS:-2000}
+      JUPITER_MARK_MS: ${JUPITER_MARK_MS:-5000}
+      WATCHER_GAP_SEC: ${WATCHER_GAP_SEC:-45}
+      MAX_CONCURRENT_POSITIONS: ${MAX_CONCURRENT_POSITIONS:-4}
+      MAX_TRADE_SOL: ${MAX_TRADE_SOL:-0.5}
+      MAX_SNIPE_SOL: ${MAX_SNIPE_SOL:-0.15}
+      MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-3}
+      MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-250}
+      JITO_TIP_SOL: ${JITO_TIP_SOL:-0.001}
+    logging: *default-logging
+
+  # Bot 4: Aggressive Snipe Sleeve
+  bot4-snipe:
+    build:
+      context: ..
+      dockerfile: infra/gateway/Dockerfile
+    command: ["npm", "run", "bot:snipe"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      <<: *common-env
+      COHORT: ${COHORT:-v1}
+      EXECUTION_MODE: ${EXECUTION_MODE:-paper}
+      MAX_SNIPE_SOL: ${MAX_SNIPE_SOL:-0.15}
+      MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-3}
+      MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-250}
+      JITO_TIP_SOL: ${JITO_TIP_SOL:-0.001}
+    logging: *default-logging
+
+  # Telegram Gateway Controller + Mini-App Dashboard
+  bot-tg:
+    build:
+      context: ..
+      dockerfile: infra/gateway/Dockerfile
+    command: ["npm", "run", "bot:tg"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      <<: *common-env
+      COHORT: ${COHORT:-v1}
+      EXECUTION_MODE: ${EXECUTION_MODE:-paper}
+      DASHBOARD_HOST: "0.0.0.0"
+      DASHBOARD_PORT: ${DASHBOARD_PORT:-8787}
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8787}:${DASHBOARD_PORT:-8787}"
+    logging: *default-logging
+
+volumes:
+  pgdata:
+  redisdata:

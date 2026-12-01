@@ -19,6 +19,8 @@ import {
 } from "./db.js";
 import { resolveToken } from "./parser.js";
 import { auditToken } from "./gatekeeper.js";
+import { scanExp001Confluence, scanExp003Breakouts } from "./strategies_conservative.js";
+import { buildShieldFeaturesFromToken, recordShieldPrediction, scoreWithShield } from "./shield.js";
 
 interface SnapshotRow {
   mint_address: string;
@@ -241,6 +243,23 @@ async function scanExp002Candidates(): Promise<void> {
       continue;
     }
 
+    // Predictive Shield filter on managed track (protocol track still logged cleanly)
+    // EXP-002 is an A/B experiment: the shield is observe-only here (logged, never blocks) so both arms
+    // enter on identical signals. The record also supplies real static features for mid-trade scoring.
+    const shieldFeatures = buildShieldFeaturesFromToken(resolved, audit, 0);
+    const shield = scoreWithShield(shieldFeatures);
+    void recordShieldPrediction({
+      mintAddress: resolved.mint,
+      context: "pre_entry",
+      score: shield,
+      features: shieldFeatures,
+    });
+    if (shield.blockEntry) {
+      console.log(
+        `[bot-2] Shield would flag ${resolved.symbol} (pRug=${(shield.pRug * 100).toFixed(1)}%, observe-only): ${shield.reasons.join(", ")}`
+      );
+    }
+
     signalsTriggered++;
     const rationale = `EXP-002 Pullback (-${drawdownPct.toFixed(1)}%) + RSI Recovery (${prevRsi.toFixed(1)}→${currRsi.toFixed(1)}) | Rank ${rankScore}/100 | Liq $${Math.round(resolved.liquidityUsd).toLocaleString("en-US")}`;
 
@@ -303,8 +322,10 @@ async function runScannerLoop(stopSignal: { stopped: boolean }): Promise<void> {
   while (!stopSignal.stopped) {
     try {
       await scanExp002Candidates();
+      await scanExp001Confluence();
+      await scanExp003Breakouts();
     } catch (err) {
-      console.error("[bot-2] EXP-002 scanner error:", (err as Error).message);
+      console.error("[bot-2] Strategy scanner error:", (err as Error).message);
     }
     await new Promise((r) => setTimeout(r, config.vetScanMs));
   }

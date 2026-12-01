@@ -55,8 +55,11 @@ const token = (symbol = "T", name = "Test"): ResolvedToken => ({
 
 const report = (over: Partial<GatekeeperReport> = {}): GatekeeperReport => ({
   passed: true, checkedAt: new Date(), latencyMs: 420, mintAuthorityRevoked: true, freezeAuthorityRevoked: true,
+  tokenProgram: "spl-token", dangerousExtensions: [],
   supply: 1e9, top10ExclVaultPct: 12.3, poolAgeMinutes: 90,
-  rugCheck: { status: "ok", score: 200, risks: [] }, failures: [], warnings: [], ...over,
+  rugCheck: { status: "ok", score: 200, risks: [] },
+  honeypotCheck: { status: "safe", buyOk: true, sellOk: true, roundTripLossPct: 0.4, reason: "Round-trip verified (0.4% spread/fee)." },
+  failures: [], warnings: [], ...over,
 });
 
 const hist: DbTokenHistory = {

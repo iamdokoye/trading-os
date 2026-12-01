@@ -1,0 +1,502 @@
+"""Predictive Shield & Self-Learning Champion/Challenger Trainer.
+
+Extracts point-in-time on-chain, orderflow, liquidity, concentration, and token
+metadata/description features from recorded `tracked_tokens` + `token_snapshots`,
+trains calibrated walk-forward L2 logistic models for:
+  - p_rug       : probability of rug / liquidity collapse (<$5k or -75% liq / -80% price)
+  - p_dump_5m   : probability of imminent 15m dump (>15% price or liquidity drop)
+  - p_winner_2x : probability of achieving >=2x upside before rugging
+
+Strictly uses chronological out-of-sample splits (no random-split future leakage)
+and promotes a Challenger model to `champion.json` only if OOS AUC & Brier beat
+the existing champion.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import asyncpg
+import numpy as np
+import pandas as pd
+
+DB_URL = os.getenv("DATABASE_URL", "postgresql:///trading_os")
+MODELS_DIR = Path(__file__).resolve().parent / "models"
+CHAMPION_PATH = MODELS_DIR / "champion.json"
+
+FEATURE_NAMES: list[str] = [
+    "log_liq_usd",
+    "liq_to_fdv_ratio",
+    "liq_change_5m_pct",
+    "liq_drawdown_peak_pct",
+    "ret_5m_pct",
+    "price_drawdown_peak_pct",
+    "vol_1h_to_liq_ratio",
+    "vol_5m_to_liq_ratio",
+    "buys_sells_imbalance",
+    "tx_velocity_5m",
+    "top_10_holder_pct",
+    "mint_revoked",
+    "freeze_revoked",
+    "lp_burned_or_locked",
+    "has_socials",
+    "has_unicode_spoof",
+    "copycat_ticker_count",
+    "symbol_hype_score",
+]
+
+
+def _sigmoid(z: np.ndarray) -> np.ndarray:
+    z_clipped = np.clip(z, -30.0, 30.0)
+    return 1.0 / (1.0 + np.exp(-z_clipped))
+
+
+def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
+    """Exact rank-based ROC-AUC without requiring scikit-learn."""
+    pos = y_true == 1
+    neg = y_true == 0
+    n_pos = int(pos.sum())
+    n_neg = int(neg.sum())
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    order = np.argsort(y_score)
+    ranks = np.empty_like(order, dtype=float)
+    ranks[order] = np.arange(1, len(y_score) + 1)
+    # Average ranks for ties
+    _, inv, counts = np.unique(y_score, return_inverse=True, return_counts=True)
+    if np.any(counts > 1):
+        for val_idx in np.where(counts > 1)[0]:
+            mask = inv == val_idx
+            ranks[mask] = ranks[mask].mean()
+    sum_pos_ranks = ranks[pos].sum()
+    return float((sum_pos_ranks - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
+def fit_l2_logistic(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    l2_reg: float = 1.0,
+    lr: float = 0.08,
+    epochs: int = 600,
+) -> dict[str, Any]:
+    """Fits standardized L2 logistic regression via deterministic batch gradient descent."""
+    mean = X_train.mean(axis=0)
+    std = X_train.std(axis=0)
+    std = np.where(std < 1e-6, 1.0, std)
+    Xs = (X_train - mean) / std
+
+    n, d = Xs.shape
+    w = np.zeros(d, dtype=float)
+    pos_rate = float(np.clip(y_train.mean(), 1e-4, 1.0 - 1e-4))
+    b = math.log(pos_rate / (1.0 - pos_rate))
+
+    for _ in range(epochs):
+        probs = _sigmoid(Xs @ w + b)
+        err = probs - y_train
+        grad_w = (Xs.T @ err) / n + (l2_reg / n) * w
+        grad_b = float(err.mean())
+        w -= lr * grad_w
+        b -= lr * grad_b
+
+    return {
+        "mean": [round(float(v), 6) for v in mean],
+        "std": [round(float(v), 6) for v in std],
+        "weights": [round(float(v), 6) for v in w],
+        "bias": round(float(b), 6),
+    }
+
+
+def predict_logistic(model: dict[str, Any], X: np.ndarray) -> np.ndarray:
+    mean = np.array(model["mean"], dtype=float)
+    std = np.array(model["std"], dtype=float)
+    w = np.array(model["weights"], dtype=float)
+    b = float(model["bias"])
+    Xs = (X - mean) / np.where(std < 1e-6, 1.0, std)
+    return _sigmoid(Xs @ w + b)
+
+
+def extract_metadata_features(
+    symbol: str | None,
+    name: str | None,
+    metadata: dict[str, Any] | None,
+    copycat_count: int = 0,
+) -> dict[str, float]:
+    sym = (symbol or "").strip()
+    nm = (name or "").strip()
+    combined = f"{sym} {nm}".strip()
+    has_ascii_latin = bool(re.search(r"[A-Za-z]", combined))
+    has_zero_width = bool(re.search(r"[\u200B-\u200D\uFEFF\u202A-\u202E]", combined))
+    has_confusable_script = any(
+        unicodedata.category(ch).startswith("L") and ("\u0370" <= ch <= "\u04ff")
+        for ch in combined
+    )
+    has_unicode_spoof = 1.0 if (has_zero_width or (has_ascii_latin and has_confusable_script)) else 0.0
+
+    hype_terms = ("inu", "pepe", "doge", "trump", "elon", "ai", "gpt", "100x", "moon", "gem", "pump")
+    low = combined.lower()
+    hype_hits = sum(1 for t in hype_terms if t in low)
+    if re.search(r"[^a-zA-Z0-9\s\$\.\-_]", combined):
+        hype_hits += 1
+
+    has_socials = 0.0
+    if isinstance(metadata, dict):
+        pair_data = metadata.get("pair_data") if isinstance(metadata.get("pair_data"), dict) else metadata
+        info = pair_data.get("info") if isinstance(pair_data, dict) else None
+        if isinstance(info, dict):
+            socials = info.get("socials") or []
+            websites = info.get("websites") or []
+            if len(socials) > 0 or len(websites) > 0:
+                has_socials = 1.0
+
+    return {
+        "has_socials": has_socials,
+        "has_unicode_spoof": has_unicode_spoof,
+        "copycat_ticker_count": float(min(20, copycat_count)),
+        "symbol_hype_score": float(min(5, hype_hits)),
+    }
+
+
+async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
+    """Extracts point-in-time feature rows & future outcome labels from PostgreSQL."""
+    conn = await asyncpg.connect(db_url)
+    try:
+        tokens = await conn.fetch("""
+            SELECT mint_address, symbol, name, migrated_at, metadata
+            FROM tracked_tokens
+            WHERE metadata->>'bootstrap' IS NULL
+            ORDER BY migrated_at ASC
+        """)
+        # Aggregate 1m bars per mint so dataset extraction stays fast at millions of snapshots
+        bars = await conn.fetch("""
+            WITH binned AS (
+                SELECT
+                    ts.mint_address,
+                    date_bin('1 minute', ts.snapshot_at, '2020-01-01'::timestamptz) AS bucket,
+                    ts.snapshot_at,
+                    ts.price_usd::float AS price_usd,
+                    ts.liquidity_usd::float AS liquidity_usd,
+                    ts.fdv_usd::float AS fdv_usd,
+                    ts.volume_1h_usd::float AS volume_1h_usd,
+                    ts.volume_5m_usd::float AS volume_5m_usd,
+                    COALESCE(ts.buys_5m, 0)::int AS buys_5m,
+                    COALESCE(ts.sells_5m, 0)::int AS sells_5m,
+                    ts.top_10_holder_percent::float AS top_10_holder_percent,
+                    ts.mint_authority_revoked,
+                    ts.freeze_authority_revoked,
+                    ts.lp_burned_or_locked
+                FROM token_snapshots ts
+                JOIN tracked_tokens tt ON ts.mint_address = tt.mint_address
+                WHERE tt.metadata->>'bootstrap' IS NULL
+                  AND ts.price_usd > 0
+            )
+            SELECT DISTINCT ON (mint_address, bucket)
+                mint_address, bucket, price_usd, liquidity_usd, fdv_usd,
+                volume_1h_usd, volume_5m_usd, buys_5m, sells_5m,
+                top_10_holder_percent, mint_authority_revoked,
+                freeze_authority_revoked, lp_burned_or_locked
+            FROM binned
+            ORDER BY mint_address, bucket, snapshot_at DESC
+        """)
+        # Also fetch live/paper predictions logged online so realized outcomes feed back into retraining
+        live_preds = await conn.fetch("""
+            SELECT DISTINCT ON (mint_address, date_bin('1 minute', scored_at, '2020-01-01'::timestamptz))
+                mint_address,
+                date_bin('1 minute', scored_at, '2020-01-01'::timestamptz) AS bucket,
+                p_rug::float,
+                p_dump_5m::float,
+                features
+            FROM shield_predictions
+            WHERE scored_at <= NOW() - INTERVAL '30 minutes'
+            ORDER BY mint_address, date_bin('1 minute', scored_at, '2020-01-01'::timestamptz), scored_at DESC
+            LIMIT 5000
+        """)
+    finally:
+        await conn.close()
+
+    if not bars or not tokens:
+        return pd.DataFrame()
+
+    bar_df = pd.DataFrame([dict(r) for r in bars])
+    bars_by_mint = {m: g.sort_values("bucket").reset_index(drop=True) for m, g in bar_df.groupby("mint_address")}
+    live_preds_by_mint: dict[str, list[dict[str, Any]]] = {}
+    for lp in live_preds:
+        live_preds_by_mint.setdefault(lp["mint_address"], []).append(dict(lp))
+
+    # Track copycat symbol collisions chronologically (no future leakage)
+    seen_symbols: dict[str, int] = {}
+    samples: list[dict[str, Any]] = []
+    seen_sample_keys: set[tuple[str, Any]] = set()
+
+    for tok in tokens:
+        mint = tok["mint_address"]
+        sym_norm = (tok["symbol"] or "").strip().upper()
+        copycat_count = seen_symbols.get(sym_norm, 0) if sym_norm else 0
+        if sym_norm:
+            seen_symbols[sym_norm] = copycat_count + 1
+
+        g = bars_by_mint.get(mint)
+        if g is None or len(g) < 6:
+            continue
+
+        raw_meta = tok["metadata"]
+        if isinstance(raw_meta, str):
+            try:
+                raw_meta = json.loads(raw_meta)
+            except Exception:
+                raw_meta = {}
+        meta_feats = extract_metadata_features(tok["symbol"], tok["name"], raw_meta, copycat_count)
+
+        # Sample up to 4 real-time checkpoints after migration (+5m, +15m, +30m, +60m)
+        # ONLY when the pool is actually alive and investable at t_obs (prevents circular <$5k rug label leakage!)
+        migrated_at = tok["migrated_at"]
+        bucket_times = g["bucket"].tolist()
+        target_offsets = (5, 15, 30, 60)
+        checkpoint_indices: list[int] = []
+        for off_min in target_offsets:
+            target_t = migrated_at + pd.Timedelta(minutes=off_min)
+            # First bar at or after target_t within 10 minutes
+            for i, bt in enumerate(bucket_times):
+                if bt >= target_t and (bt - target_t).total_seconds() <= 600:
+                    if i not in checkpoint_indices:
+                        checkpoint_indices.append(i)
+                    break
+
+        # Also include any logged live `shield_predictions` timestamps for this mint (feedback loop)
+        for lp in live_preds_by_mint.get(mint, []):
+            lp_t = lp["bucket"]
+            for i, bt in enumerate(bucket_times):
+                if abs((bt - lp_t).total_seconds()) <= 90:
+                    if i not in checkpoint_indices:
+                        checkpoint_indices.append(i)
+                    break
+
+        for idx in sorted(checkpoint_indices):
+            cur = g.iloc[idx]
+            t_obs = cur["bucket"]
+            sample_key = (mint, t_obs)
+            if sample_key in seen_sample_keys:
+                continue
+
+            hist = g[g["bucket"] <= t_obs]
+            future = g[g["bucket"] > t_obs]
+            if future.empty:
+                continue
+
+            cur_p = float(cur["price_usd"])
+            cur_liq = float(cur["liquidity_usd"])
+            peak_p_so_far = float(hist["price_usd"].max())
+            peak_liq_so_far = float(hist["liquidity_usd"].max())
+
+            # Investable-pool filter at t_obs: never train/evaluate rug prediction on already-dead (<$10k) tokens
+            if cur_p <= 0 or cur_liq < 10_000.0 or (peak_liq_so_far > 0 and cur_liq < peak_liq_so_far * 0.50):
+                continue
+
+            # Real timestamp-based 5m lookback (nearest bar at or before t_obs - 5m, within 12m)
+            t_back_5m = t_obs - pd.Timedelta(minutes=5)
+            prev_candidates = hist[hist["bucket"] <= t_back_5m]
+            if not prev_candidates.empty and (t_obs - prev_candidates.iloc[-1]["bucket"]).total_seconds() <= 720:
+                prev5 = prev_candidates.iloc[-1]
+            else:
+                prev5 = hist.iloc[0]
+
+            prev5_p = float(prev5["price_usd"])
+            prev5_liq = float(prev5["liquidity_usd"])
+            fdv = float(cur["fdv_usd"] or 0.0)
+            vol1h = float(cur["volume_1h_usd"] or 0.0)
+            vol5m = float(cur["volume_5m_usd"]) if cur["volume_5m_usd"] is not None else vol1h / 12.0
+            buys = float(cur["buys_5m"] or 0)
+            sells = float(cur["sells_5m"] or 0)
+
+            # Real timestamp-based future windows (require at least one observation in the 15m dump window)
+            fut_15m = future[future["bucket"] <= t_obs + pd.Timedelta(minutes=15)]
+            if fut_15m.empty:
+                continue
+            fut_6h = future[future["bucket"] <= t_obs + pd.Timedelta(hours=6)]
+            if fut_6h.empty:
+                fut_6h = future
+
+            fut_min_liq = float(fut_6h["liquidity_usd"].min())
+            fut_min_p = float(fut_6h["price_usd"].min())
+            fut15_min_p = float(fut_15m["price_usd"].min())
+            fut15_min_liq = float(fut_15m["liquidity_usd"].min())
+
+            is_rug = 1 if (fut_min_liq < 5000.0 or fut_min_liq <= cur_liq * 0.25 or fut_min_p <= cur_p * 0.20) else 0
+            is_dump_5m = 1 if (fut15_min_p <= cur_p * 0.85 or fut15_min_liq <= cur_liq * 0.85) else 0
+            hit_2x = 0
+            for _, frow in fut_6h.iterrows():
+                fp = float(frow["price_usd"])
+                fliq = float(frow["liquidity_usd"])
+                if fliq < 5000.0 or fp <= cur_p * 0.25:
+                    break
+                if fp >= cur_p * 2.0:
+                    hit_2x = 1
+                    break
+
+            seen_sample_keys.add(sample_key)
+            samples.append({
+                "mint_address": mint,
+                "migrated_at": migrated_at,
+                "observed_at": t_obs,
+                "log_liq_usd": math.log1p(max(0.0, cur_liq)),
+                "liq_to_fdv_ratio": min(2.0, cur_liq / fdv) if fdv > 0 else 0.0,
+                "liq_change_5m_pct": ((cur_liq - prev5_liq) / prev5_liq * 100.0) if prev5_liq > 0 else 0.0,
+                "liq_drawdown_peak_pct": ((peak_liq_so_far - cur_liq) / peak_liq_so_far * 100.0) if peak_liq_so_far > 0 else 0.0,
+                "ret_5m_pct": ((cur_p - prev5_p) / prev5_p * 100.0) if prev5_p > 0 else 0.0,
+                "price_drawdown_peak_pct": ((peak_p_so_far - cur_p) / peak_p_so_far * 100.0) if peak_p_so_far > 0 else 0.0,
+                "vol_1h_to_liq_ratio": min(50.0, vol1h / cur_liq),
+                "vol_5m_to_liq_ratio": min(20.0, vol5m / cur_liq),
+                "buys_sells_imbalance": (buys - sells) / (buys + sells + 1.0),
+                "tx_velocity_5m": min(500.0, buys + sells),
+                "top_10_holder_pct": float(cur["top_10_holder_percent"] or 0.0),
+                "mint_revoked": 1.0 if cur["mint_authority_revoked"] else 0.0,
+                "freeze_revoked": 1.0 if cur["freeze_authority_revoked"] else 0.0,
+                "lp_burned_or_locked": 1.0 if cur["lp_burned_or_locked"] else 0.0,
+                **meta_feats,
+                "is_rug": is_rug,
+                "is_dump_5m": is_dump_5m,
+                "is_winner_2x": hit_2x,
+            })
+
+    return pd.DataFrame(samples)
+
+
+async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict[str, Any]:
+    """Runs mint-grouped chronological walk-forward training and strict Champion/Challenger promotion."""
+    df = await build_training_dataset(db_url)
+    if df.empty or len(df) < 50:
+        return {"status": "insufficient_data", "samples": len(df)}
+
+    # Group chronological split strictly by mint migration time (zero cross-split same-token leakage)
+    mint_order = (
+        df.groupby("mint_address")["migrated_at"]
+        .min()
+        .sort_values()
+        .index.tolist()
+    )
+    split_mint_idx = max(1, int(len(mint_order) * 0.70))
+    train_mints = set(mint_order[:split_mint_idx])
+    train_df = df[df["mint_address"].isin(train_mints)].reset_index(drop=True)
+    oos_df = df[~df["mint_address"].isin(train_mints)].reset_index(drop=True)
+    if train_df.empty or oos_df.empty:
+        return {"status": "insufficient_oos_split", "samples": len(df)}
+
+    X_train = train_df[FEATURE_NAMES].to_numpy(dtype=float)
+    X_oos = oos_df[FEATURE_NAMES].to_numpy(dtype=float)
+
+    targets = ["is_rug", "is_dump_5m", "is_winner_2x"]
+    trained_heads: dict[str, Any] = {}
+    metrics: dict[str, Any] = {}
+
+    for target in targets:
+        y_train = train_df[target].to_numpy(dtype=float)
+        y_oos = oos_df[target].to_numpy(dtype=float)
+        head = fit_l2_logistic(X_train, y_train)
+        oos_probs = predict_logistic(head, X_oos)
+        auc = compute_roc_auc(y_oos, oos_probs)
+        brier = float(np.mean((oos_probs - y_oos) ** 2))
+        trained_heads[target] = head
+        metrics[target] = {
+            "train_pos_rate": round(float(y_train.mean()), 4),
+            "oos_pos_rate": round(float(y_oos.mean()), 4),
+            "oos_auc": round(auc, 4),
+            "oos_brier": round(brier, 4),
+        }
+
+    version = f"shield-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    artifact = {
+        "schema_version": 2,
+        "model_version": version,
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "feature_names": FEATURE_NAMES,
+        "train_samples": int(len(train_df)),
+        "oos_samples": int(len(oos_df)),
+        "metrics": metrics,
+        "heads": trained_heads,
+    }
+
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    challenger_path = MODELS_DIR / f"{version}.json"
+    challenger_path.write_text(json.dumps(artifact, indent=2))
+
+    # Strict Champion/Challenger Gate: evaluate BOTH Challenger and Incumbent on the SAME OOS slice!
+    avg_auc = float(np.mean([metrics[t]["oos_auc"] for t in targets]))
+    avg_brier = float(np.mean([metrics[t]["oos_brier"] for t in targets]))
+    promoted = False
+    champion_status = "challenger"
+    incumbent_avg_auc = 0.0
+    incumbent_avg_brier = 1.0
+    incumbent_compatible = False
+
+    if CHAMPION_PATH.exists():
+        try:
+            prev = json.loads(CHAMPION_PATH.read_text())
+            if prev.get("schema_version") == 2 and prev.get("feature_names") == FEATURE_NAMES:
+                prev_heads = prev.get("heads", {})
+                aucs = []
+                briers = []
+                for t in targets:
+                    if t in prev_heads:
+                        y_oos = oos_df[t].to_numpy(dtype=float)
+                        p_inc = predict_logistic(prev_heads[t], X_oos)
+                        aucs.append(compute_roc_auc(y_oos, p_inc))
+                        briers.append(float(np.mean((p_inc - y_oos) ** 2)))
+                if len(aucs) == len(targets):
+                    incumbent_avg_auc = float(np.mean(aucs))
+                    incumbent_avg_brier = float(np.mean(briers))
+                    incumbent_compatible = True
+        except Exception:
+            incumbent_compatible = False
+
+    if promote and avg_auc >= 0.58 and (
+        not incumbent_compatible
+        or (avg_auc > incumbent_avg_auc and avg_brier <= incumbent_avg_brier)
+    ):
+        CHAMPION_PATH.write_text(json.dumps(artifact, indent=2))
+        promoted = True
+        champion_status = "champion"
+
+    try:
+        conn = await asyncpg.connect(db_url)
+        if promoted:
+            await conn.execute("UPDATE shield_models SET status = 'retired' WHERE status = 'champion'")
+        await conn.execute(
+            """
+            INSERT INTO shield_models (model_version, status, train_samples, oos_samples, metrics, artifact_path)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+            ON CONFLICT (model_version) DO NOTHING
+            """,
+            version,
+            champion_status,
+            len(train_df),
+            len(oos_df),
+            json.dumps(metrics),
+            str(CHAMPION_PATH if promoted else challenger_path),
+        )
+        await conn.close()
+    except Exception:
+        pass
+
+    return {
+        "status": champion_status,
+        "promoted": promoted,
+        "model_version": version,
+        "train_samples": len(train_df),
+        "oos_samples": len(oos_df),
+        "avg_oos_auc": round(avg_auc, 4),
+        "avg_oos_brier": round(avg_brier, 4),
+        "incumbent_same_oos_auc": round(incumbent_avg_auc, 4) if incumbent_compatible else None,
+        "metrics": metrics,
+        "artifact_path": str(CHAMPION_PATH if promoted else challenger_path),
+    }
+
+
+if __name__ == "__main__":
+    res = asyncio.run(train_and_evaluate())
+    print(json.dumps(res, indent=2))

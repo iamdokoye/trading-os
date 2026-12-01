@@ -297,9 +297,9 @@ export function startDashboard(): http.Server {
     send(res, 404, "not found", "text/plain");
   });
 
-  // Bind to loopback only: the tunnel (or reverse proxy on the VPS) is the public entry point.
-  server.listen(config.dashboardPort, "127.0.0.1", () => {
-    console.log(`[dashboard] listening on http://127.0.0.1:${config.dashboardPort}`);
+  // Bind to configured host (defaults to loopback 127.0.0.1 locally; 0.0.0.0 inside Docker behind host loopback port-map)
+  server.listen(config.dashboardPort, config.dashboardHost, () => {
+    console.log(`[dashboard] listening on http://${config.dashboardHost}:${config.dashboardPort}`);
   });
   return server;
 }

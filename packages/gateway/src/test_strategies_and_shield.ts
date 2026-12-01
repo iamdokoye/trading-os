@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { evaluateExitDecision, type OpenPositionState } from "./exit_analyzer.js";
+import {
+  clearStaticShieldCache,
+  extractTokenTextSignals,
+  loadStaticShieldFeatures,
+  pickStaticFeatures,
+  scoreWithShield,
+  type ShieldFeatures,
+} from "./shield.js";
+import { evaluateExp001Confluence, evaluateExp003Breakout, type Bar15m } from "./strategies_conservative.js";
+import { evaluateSnipeVelocity } from "./worker-snipe.js";
+import type { ResolvedToken } from "./parser.js";
+
+function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
+  return {
+    id: 1,
+    mintAddress: "MintTest111111111111111111111111111111111111",
+    poolAddress: "PoolTest111111111111111111111111111111111111",
+    symbol: "TEST",
+    venue: "pumpswap",
+    mode: "paper",
+    strategy,
+    openedAt: new Date(Date.now() - 10 * 60 * 1000),
+    entrySol: 0.05,
+    remainingPct: 100,
+    entryPriceUsd: 1.0,
+    entryLiquidityUsd: entryLiq,
+    peakPriceUsd: 1.0,
+    peakLiquidityUsd: entryLiq,
+    lastPriceUsd: 1.0,
+    lastLiquidityUsd: entryLiq,
+    tp1Taken: false,
+    tp2Taken: false,
+    realizedSol: 0,
+    rawTokensHeld: "1000",
+  };
+}
+
+// 1. Snipe sleeve volatility-scaled stop (-18% holds on thin $18k pool, -23% exits) + House Money TP1
+{
+  const snipePos = makePos("snipe_migration", 18000);
+  const holdNoise = evaluateExitDecision(snipePos, {
+    priceUsd: 0.82, // -18%, within -22% thin-snipe volatility band
+    liquidityUsd: 17500,
+    volume5mUsd: 8000,
+    buys5m: 15,
+    sells5m: 12,
+    priceChange5mPct: -5,
+    observedAt: new Date(),
+  });
+  assert.equal(holdNoise.action, "HOLD");
+
+  const hardOut = evaluateExitDecision(snipePos, {
+    priceUsd: 0.77, // -23%, exceeds -22% floor
+    liquidityUsd: 17500,
+    volume5mUsd: 8000,
+    buys5m: 10,
+    sells5m: 18,
+    priceChange5mPct: -12,
+    observedAt: new Date(),
+  });
+  assert.equal(hardOut.action, "HARD_STOP");
+
+  const houseMoney = evaluateExitDecision(snipePos, {
+    priceUsd: 1.65, // +65% -> triggers snipe TP1 & sells >= 61% to recover 100% principal
+    liquidityUsd: 24000,
+    volume5mUsd: 25000,
+    buys5m: 40,
+    sells5m: 10,
+    priceChange5mPct: 35,
+    observedAt: new Date(),
+  });
+  assert.equal(houseMoney.action, "PARTIAL_TP");
+  assert.ok(houseMoney.sellPctOfOriginal >= 60);
+}
+
+// 2. Predictive Shield emergency dump exit
+{
+  const pos = makePos("exp-002-managed-5layer", 30000);
+  const feats: ShieldFeatures = {
+    log_liq_usd: Math.log1p(30000),
+    liq_to_fdv_ratio: 0.2,
+    liq_change_5m_pct: -8,
+    liq_drawdown_peak_pct: 10,
+    ret_5m_pct: -12,
+    price_drawdown_peak_pct: 14,
+    vol_1h_to_liq_ratio: 2,
+    vol_5m_to_liq_ratio: 0.5,
+    buys_sells_imbalance: -0.7,
+    tx_velocity_5m: 40,
+    top_10_holder_pct: 25,
+    mint_revoked: 1,
+    freeze_revoked: 1,
+    lp_burned_or_locked: 1,
+    ...extractTokenTextSignals("TEST", "Test Token", true, 0),
+  };
+  const shield = scoreWithShield(feats);
+  assert.ok(shield.pRug >= 0 && shield.pRug <= 1);
+
+  const forcedDump = evaluateExitDecision(pos, {
+    priceUsd: 0.96,
+    liquidityUsd: 28000,
+    volume5mUsd: 9000,
+    buys5m: 5,
+    sells5m: 25,
+    priceChange5mPct: -8,
+    observedAt: new Date(),
+    shieldScore: { ...shield, emergencyExit: true, pDump5m: 0.93, reasons: ["imminent_dump_prob(93.0%)"] },
+  });
+  assert.equal(forcedDump.action, "PREDICTIVE_DUMP_EXIT");
+  assert.equal(forcedDump.closesPosition, true);
+
+  // Mixed-script homoglyph ("SОL") triggers spoof; legitimate CJK/accented ticker does not
+  assert.equal(extractTokenTextSignals("SОL", "Fake Sol", false).has_unicode_spoof, 1);
+  assert.equal(extractTokenTextSignals("NEKO猫", "Café Cat", true).has_unicode_spoof, 0);
+}
+
+// 3. EXP-003 Volume & Buyer Breakout
+{
+  const bars: Bar15m[] = [];
+  const t0 = Date.now() - 30 * 15 * 60 * 1000;
+  // Earlier bars with higher median volume (so 4h mean is quieter than 7d median)
+  for (let i = 0; i < 20; i++) {
+    bars.push({ bucketMs: t0 + i * 900_000, open: 1, close: 1.01, liquidity: 100_000, volume15m: 20_000, buys15m: 20 });
+  }
+  // Quiet trailing 4h (16 bars)
+  for (let i = 20; i < 36; i++) {
+    bars.push({ bucketMs: t0 + i * 900_000, open: 1, close: 1.0, liquidity: 100_000, volume15m: 4_000, buys15m: 5 });
+  }
+  // Breakout bar: 5x volume (20k), 4x buys (20), green close
+  bars.push({ bucketMs: t0 + 36 * 900_000, open: 1.0, close: 1.12, liquidity: 105_000, volume15m: 20_000, buys15m: 20 });
+
+  const sig = evaluateExp003Breakout(bars);
+  assert.equal(sig.triggered, true);
+  assert.ok(sig.volMultiple >= 4.0);
+  assert.ok(sig.buyerMultiple >= 3.0);
+}
+
+// 4. EXP-001 Smart Money Confluence
+{
+  const now = Date.now();
+  const hits = evaluateExp001Confluence(
+    [
+      { wallet: "W1", mint: "M1", timestampMs: now - 60_000 },
+      { wallet: "W2", mint: "M1", timestampMs: now - 30_000 },
+      { wallet: "W3", mint: "M1", timestampMs: now - 10_000 },
+      { wallet: "W1", mint: "M2", timestampMs: now - 10_000 },
+    ],
+    now,
+    3,
+    10 * 60 * 1000
+  );
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].mint, "M1");
+  assert.equal(hits[0].count, 3);
+}
+
+// 5. Snipe Velocity Eligibility
+{
+  const tok: ResolvedToken = {
+    inputAddress: "MintSnipe",
+    sourceType: "raw_text",
+    mint: "MintSnipe",
+    poolAddress: "PoolSnipe",
+    venue: "pumpswap",
+    symbol: "SNIP",
+    name: "Snipe Token",
+    priceUsd: 0.001,
+    liquidityUsd: 22_000,
+    fdvUsd: 150_000,
+    volume1hUsd: 80_000,
+    pairCreatedAt: new Date(),
+    dexScreenerUrl: null,
+    isBondingCurve: false,
+    rawPair: {
+      chainId: "solana",
+      dexId: "pumpswap",
+      pairAddress: "PoolSnipe",
+      baseToken: { address: "MintSnipe", symbol: "SNIP", name: "Snipe Token" },
+      quoteToken: { address: "So11111111111111111111111111111111111111112", symbol: "SOL" },
+      txns: { m5: { buys: 35, sells: 10 } },
+      priceChange: { m5: 18 },
+    },
+  };
+  const vel = evaluateSnipeVelocity(tok);
+  assert.equal(vel.eligible, true);
+  assert.ok(vel.dynamicJitoTipSol >= 0.002);
+}
+
+// ── Static shield features: real entry-time values only, never fabricated ──
+{
+  const fullFeatures: ShieldFeatures = {
+    log_liq_usd: 10,
+    liq_to_fdv_ratio: 0.4,
+    liq_change_5m_pct: 0,
+    liq_drawdown_peak_pct: 0,
+    ret_5m_pct: 3,
+    price_drawdown_peak_pct: 0,
+    vol_1h_to_liq_ratio: 1,
+    vol_5m_to_liq_ratio: 0.1,
+    buys_sells_imbalance: 0.2,
+    tx_velocity_5m: 30,
+    top_10_holder_pct: 41.5,
+    mint_revoked: 1,
+    freeze_revoked: 0,
+    lp_burned_or_locked: 1,
+    has_socials: 0,
+    has_unicode_spoof: 1,
+    copycat_ticker_count: 4,
+    symbol_hype_score: 2,
+  };
+
+  // pickStaticFeatures keeps only the static keys
+  const picked = pickStaticFeatures(fullFeatures);
+  assert.deepEqual(Object.keys(picked).sort(), [
+    "copycat_ticker_count",
+    "freeze_revoked",
+    "has_socials",
+    "has_unicode_spoof",
+    "liq_to_fdv_ratio",
+    "lp_burned_or_locked",
+    "mint_revoked",
+    "symbol_hype_score",
+    "top_10_holder_pct",
+  ]);
+  assert.equal(picked.top_10_holder_pct, 41.5);
+
+  // Returns the recorded values (JSONB numbers may arrive as strings) and caches them
+  clearStaticShieldCache();
+  let calls = 0;
+  const found = async () => {
+    calls++;
+    return { rows: [{ features: { ...fullFeatures, top_10_holder_pct: "41.5" } as unknown as Record<string, unknown> }] };
+  };
+  const a = await loadStaticShieldFeatures("MintFound", found);
+  assert.equal(a?.top_10_holder_pct, 41.5);
+  assert.equal(a?.freeze_revoked, 0);
+  assert.equal(a?.has_unicode_spoof, 1);
+  await loadStaticShieldFeatures("MintFound", found);
+  assert.equal(calls, 1, "found result must be cached");
+
+  // No record -> null (caller skips scoring), negative result cached briefly
+  clearStaticShieldCache();
+  let emptyCalls = 0;
+  const empty = async () => {
+    emptyCalls++;
+    return { rows: [] };
+  };
+  assert.equal(await loadStaticShieldFeatures("MintNone", empty), null);
+  assert.equal(await loadStaticShieldFeatures("MintNone", empty), null);
+  assert.equal(emptyCalls, 1, "null result must be cached to avoid per-tick DB hits");
+
+  // Incomplete record (missing a static key) -> null, not partially filled defaults
+  clearStaticShieldCache();
+  const { top_10_holder_pct: _omit, ...partial } = fullFeatures;
+  void _omit;
+  const incomplete = async () => ({ rows: [{ features: partial as unknown as Record<string, unknown> }] });
+  assert.equal(await loadStaticShieldFeatures("MintPartial", incomplete), null);
+
+  // DB failure -> null, never throws
+  clearStaticShieldCache();
+  const boom = async () => {
+    throw new Error("db down");
+  };
+  assert.equal(await loadStaticShieldFeatures("MintErr", boom), null);
+}
+
+console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

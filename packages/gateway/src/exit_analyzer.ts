@@ -1,4 +1,6 @@
+import { classifySleeve } from "@trading-os/risk";
 import { config } from "./config.js";
+import type { ShieldScoreResult } from "./shield.js";
 
 export interface OpenPositionState {
   id: number;
@@ -33,12 +35,15 @@ export interface LiveMarketTick {
   observedAt: Date;
   /** Where priceUsd came from: DexScreener (default), a live Jupiter sell quote, or a recorder snapshot. */
   priceSource?: "dexscreener" | "jupiter_quote" | "snapshot_replay";
+  /** Optional real-time Predictive Shield score for early dump/rug exit. */
+  shieldScore?: ShieldScoreResult;
 }
 
 export type ExitActionType =
   | "HOLD"
   | "PARTIAL_TP"
   | "LIQ_DRAIN_EXIT"
+  | "PREDICTIVE_DUMP_EXIT"
   | "MOMENTUM_EXHAUSTION"
   | "TRAIL_STOP"
   | "HARD_STOP"
@@ -72,6 +77,8 @@ export function evaluateExitDecision(
   pos: OpenPositionState,
   tick: LiveMarketTick
 ): ExitDecision {
+  const sleeve = classifySleeve(pos.strategy);
+  const isSnipe = sleeve === "snipe";
   const newPeakPriceUsd = Math.max(pos.peakPriceUsd, tick.priceUsd);
   const newPeakLiquidityUsd = Math.max(pos.peakLiquidityUsd, tick.liquidityUsd);
 
@@ -88,12 +95,23 @@ export function evaluateExitDecision(
       ? ((newPeakPriceUsd - tick.priceUsd) / newPeakPriceUsd) * 100
       : 0;
 
+  // Volatility-normalized initial hard stop: thin snipes get slightly wider wiggle room to avoid noise wicks,
+  // while conservative positions use config.hardStopPct (15%).
+  const initialHardStopPct = isSnipe
+    ? pos.entryLiquidityUsd < 25000
+      ? Math.max(config.hardStopPct, 22)
+      : Math.max(config.hardStopPct, 18)
+    : config.hardStopPct;
+
+  const tp1TargetPct = isSnipe ? 60 : config.tp1GainPct;
+  const tp2TargetPct = isSnipe ? 150 : config.tp2GainPct;
+
   // Compute dynamic stop-loss price floor
-  let activeStopPriceUsd = pos.entryPriceUsd * (1 - config.hardStopPct / 100);
-  if (pos.tp2Taken || peakGainPct >= config.tp2GainPct) {
-    // Tight 12% trailing stop from peak, floored at +40% above entry
-    activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.88, pos.entryPriceUsd * 1.4);
-  } else if (pos.tp1Taken || peakGainPct >= config.tp1GainPct) {
+  let activeStopPriceUsd = pos.entryPriceUsd * (1 - initialHardStopPct / 100);
+  if (pos.tp2Taken || peakGainPct >= tp2TargetPct) {
+    // Tight 12% trailing stop from peak, floored at +40% (+60% for snipes) above entry
+    activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.88, pos.entryPriceUsd * (isSnipe ? 1.6 : 1.4));
+  } else if (pos.tp1Taken || peakGainPct >= tp1TargetPct) {
     // 15% trailing stop from peak, floored strictly at breakeven (0%)
     activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.85, pos.entryPriceUsd * 1.0);
   } else if (peakGainPct >= 15) {
@@ -160,8 +178,19 @@ export function evaluateExitDecision(
     };
   }
 
-  // ── LAYER 2: TIERED PARTIAL TAKE-PROFITS (LOCK GAINS & DE-RISK) ──
-  if (!pos.tp2Taken && gainPct >= config.tp2GainPct && pos.remainingPct > 25) {
+  // ── LAYER 1B: PREDICTIVE SHIELD EARLY DUMP / RUG ESCAPE ──
+  if (tick.shieldScore?.emergencyExit) {
+    return {
+      ...base,
+      action: "PREDICTIVE_DUMP_EXIT",
+      sellPctOfOriginal: pos.remainingPct,
+      closesPosition: true,
+      reason: `Predictive Shield emergency exit (${tick.shieldScore.modelVersion}): pDump5m=${(tick.shieldScore.pDump5m * 100).toFixed(1)}%, pRug=${(tick.shieldScore.pRug * 100).toFixed(1)}% [${tick.shieldScore.reasons.join(", ")}].`,
+    };
+  }
+
+  // ── LAYER 2: TIERED PARTIAL TAKE-PROFITS ("HOUSE MONEY" RECOVERY & MOONBAG) ──
+  if (!pos.tp2Taken && gainPct >= tp2TargetPct && pos.remainingPct > 25) {
     const sellAmt = Math.min(pos.remainingPct - 25, pos.tp1Taken ? 25 : 75);
     return {
       ...base,
@@ -174,15 +203,18 @@ export function evaluateExitDecision(
     };
   }
 
-  if (!pos.tp1Taken && gainPct >= config.tp1GainPct && pos.remainingPct >= 50) {
-    const sellAmt = 50;
+  if (!pos.tp1Taken && gainPct >= tp1TargetPct && pos.remainingPct >= 50) {
+    // Recover initial principal ("house money") on snipes when gain allows, else sell 50%
+    const sellAmt = isSnipe
+      ? Math.min(65, Math.max(50, Math.ceil(100 / (1 + gainPct / 100))))
+      : 50;
     return {
       ...base,
       action: "PARTIAL_TP",
       sellPctOfOriginal: sellAmt,
       closesPosition: false,
       markTp1: true,
-      reason: `Tier-1 Take Profit hit (+${gainPct.toFixed(1)}%): selling 50% & ratcheting stop-loss to breakeven.`,
+      reason: `Tier-1 Take Profit hit (+${gainPct.toFixed(1)}%): selling ${sellAmt}% & ratcheting stop-loss to breakeven.`,
     };
   }
 
@@ -213,23 +245,25 @@ export function evaluateExitDecision(
       closesPosition: true,
       reason: isTrailing
         ? `Dynamic trailing stop triggered at ${gainPct >= 0 ? "+" : ""}${gainPct.toFixed(1)}% (peak was +${peakGainPct.toFixed(1)}%, -${drawdownFromPeakPct.toFixed(1)}% off peak).`
-        : `Hard stop-loss triggered at ${gainPct.toFixed(1)}% (floor -${config.hardStopPct}%).`,
+        : `Hard stop-loss triggered at ${gainPct.toFixed(1)}% (floor -${initialHardStopPct}%).`,
     };
   }
 
   // ── LAYER 5: STAGNATION & MAX HORIZON TIME EXIT ──
   const ageMinutes = (tick.observedAt.getTime() - pos.openedAt.getTime()) / 60000;
-  if (ageMinutes >= config.maxHoldMinutes) {
+  const effectiveMaxHold = isSnipe ? Math.min(config.maxHoldMinutes, 120) : config.maxHoldMinutes;
+  const effectiveStagnation = isSnipe ? Math.min(config.stagnationMinutes, 25) : config.stagnationMinutes;
+  if (ageMinutes >= effectiveMaxHold) {
     return {
       ...base,
       action: "TIME_EXIT",
       sellPctOfOriginal: pos.remainingPct,
       closesPosition: true,
-      reason: `Max hold horizon (${config.maxHoldMinutes}m) reached at ${gainPct >= 0 ? "+" : ""}${gainPct.toFixed(1)}%.`,
+      reason: `Max hold horizon (${effectiveMaxHold}m) reached at ${gainPct >= 0 ? "+" : ""}${gainPct.toFixed(1)}%.`,
     };
   }
 
-  if (ageMinutes >= config.stagnationMinutes && gainPct < 5 && peakGainPct < 15) {
+  if (ageMinutes >= effectiveStagnation && gainPct < 5 && peakGainPct < 15) {
     return {
       ...base,
       action: "TIME_EXIT",

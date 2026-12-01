@@ -179,7 +179,7 @@ export interface ExecJobPayload {
   poolAddress: string | null;
   symbol: string;
   venue: string;
-  strategy: "exp-002" | "manual_tg";
+  strategy: "exp-001" | "exp-002" | "exp-003" | "snipe_migration" | "manual_tg" | (string & {});
   solAmount: number;
   priceUsd: number;
   liquidityUsd: number;

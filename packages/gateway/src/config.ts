@@ -41,6 +41,7 @@ export const config = {
   cohort: process.env.COHORT || "v1",
 
   // Mini app dashboard (Telegram requires a public HTTPS URL, e.g. a Cloudflare/ngrok tunnel locally)
+  dashboardHost: process.env.DASHBOARD_HOST || "127.0.0.1",
   dashboardPort: Number(process.env.DASHBOARD_PORT || "8787"),
   dashboardUrl: (process.env.DASHBOARD_URL || "").replace(/\/+$/, ""),
 

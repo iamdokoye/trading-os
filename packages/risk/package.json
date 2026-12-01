@@ -1,0 +1,21 @@
+{
+  "name": "@trading-os/risk",
+  "version": "0.1.0",
+  "description": "Deterministic Risk Engine for Trading OS (sleeve caps, drawdown halts, kill switch, profit sweep)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsx src/test_risk.ts"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

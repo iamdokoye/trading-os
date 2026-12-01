@@ -175,93 +175,125 @@ async def run_backtest() -> None:
     gaps = await conn.fetch("SELECT source, severity, gap_start, gap_end FROM collector_gaps ORDER BY gap_start DESC")
     crit_gaps = [g for g in gaps if g["severity"] == "critical"]
 
-    # 2. Load real migrations only (exclude bootstrap tokens)
-    rows = await conn.fetch("""
+    # 2. Summary metadata + SQL-aggregated 5-minute bars (avoids loading millions of raw rows)
+    meta_row = await conn.fetchrow("""
         SELECT
-            ts.mint_address,
-            tt.symbol,
-            tt.venue,
-            tt.migrated_at,
-            ts.snapshot_at,
-            ts.price_usd::float AS price_usd,
-            ts.liquidity_usd::float AS liquidity_usd,
-            ts.volume_1h_usd::float AS volume_1h_usd,
-            ts.volume_5m_usd::float AS volume_5m_usd
+            min(ts.snapshot_at) AS t_min,
+            max(ts.snapshot_at) AS t_max,
+            count(*)::bigint AS total_snaps,
+            count(DISTINCT ts.mint_address)::int AS n_tokens
         FROM token_snapshots ts
         JOIN tracked_tokens tt ON ts.mint_address = tt.mint_address
         WHERE tt.metadata->>'bootstrap' IS NULL
-        ORDER BY ts.mint_address, ts.snapshot_at ASC
     """)
-    await conn.close()
-
-    df = pd.DataFrame([dict(r) for r in rows])
-    if df.empty:
+    if not meta_row or not meta_row["total_snaps"]:
+        await conn.close()
         print("No real migration snapshots found.")
         return
 
-    t_min, t_max = df["snapshot_at"].min(), df["snapshot_at"].max()
+    bar_rows = await conn.fetch("""
+        WITH binned AS (
+            SELECT
+                ts.mint_address,
+                date_bin('5 minutes', ts.snapshot_at, '2020-01-01'::timestamptz) AS bucket,
+                ts.snapshot_at,
+                ts.price_usd::float AS price_usd,
+                ts.liquidity_usd::float AS liquidity_usd,
+                ts.volume_1h_usd::float AS volume_1h_usd,
+                ts.volume_5m_usd::float AS volume_5m_usd
+            FROM token_snapshots ts
+            JOIN tracked_tokens tt ON ts.mint_address = tt.mint_address
+            WHERE tt.metadata->>'bootstrap' IS NULL
+              AND ts.price_usd > 0
+        ),
+        agg AS (
+            SELECT
+                mint_address,
+                bucket,
+                max(price_usd) AS high,
+                max(volume_5m_usd) AS vol5m,
+                count(*)::int AS snap_count
+            FROM binned
+            GROUP BY mint_address, bucket
+        ),
+        last_in_bucket AS (
+            SELECT DISTINCT ON (mint_address, bucket)
+                mint_address,
+                bucket,
+                price_usd AS close,
+                liquidity_usd AS liquidity,
+                volume_1h_usd AS vol1h
+            FROM binned
+            ORDER BY mint_address, bucket, snapshot_at DESC
+        )
+        SELECT
+            a.mint_address,
+            tt.symbol,
+            tt.venue,
+            tt.migrated_at,
+            a.bucket,
+            a.high,
+            l.close,
+            l.liquidity,
+            l.vol1h,
+            a.vol5m,
+            a.snap_count
+        FROM agg a
+        JOIN last_in_bucket l ON a.mint_address = l.mint_address AND a.bucket = l.bucket
+        JOIN tracked_tokens tt ON a.mint_address = tt.mint_address
+        ORDER BY a.mint_address, a.bucket ASC
+    """)
+
+    bars_df = pd.DataFrame([dict(r) for r in bar_rows])
+    if bars_df.empty:
+        await conn.close()
+        print("No closed 5-minute bars found.")
+        return
+
+    t_min, t_max = meta_row["t_min"], meta_row["t_max"]
     hours = (t_max - t_min).total_seconds() / 3600.0
-    n_tokens = df["mint_address"].nunique()
+    n_tokens = meta_row["n_tokens"]
 
     print("=" * 76)
     print("        TRADING OS — EXP-002 PROTOCOL.md BACKTEST REPLAY HARNESS")
     print(f" Window: {t_min.strftime('%Y-%m-%d %H:%M UTC')} → {t_max.strftime('%Y-%m-%d %H:%M UTC')} ({hours:.2f}h)")
-    print(f" Snapshots: {len(df):,} | Real Migrations: {n_tokens} | Collector Gaps: {len(gaps)} ({len(crit_gaps)} critical)")
+    print(f" Snapshots: {meta_row['total_snaps']:,} | Real Migrations: {n_tokens} | Collector Gaps: {len(gaps)} ({len(crit_gaps)} critical)")
     print(f" Friction: Constant-Product Depth Slippage + 0.25% DEX + {JITO_TIP_SOL} SOL Jito Tip | Trade: {TRADE_SOL} SOL")
     print("=" * 76)
 
-    # Pre-index per-mint dataframes for fast point-in-time counterfactual lookup
-    by_mint: dict[str, pd.DataFrame] = {}
     meta_by_mint: dict[str, dict] = {}
-    for mint, g in df.groupby("mint_address"):
-        g = g.sort_values("snapshot_at").reset_index(drop=True)
-        by_mint[mint] = g
+    bars_by_mint: dict[str, pd.DataFrame] = {}
+    for mint, g in bars_df.groupby("mint_address"):
+        g = g.sort_values("bucket").reset_index(drop=True)
+        bars_by_mint[mint] = g
         meta_by_mint[mint] = {
             "symbol": g["symbol"].iloc[0] or mint[:8],
             "venue": g["venue"].iloc[0],
             "migrated_at": g["migrated_at"].iloc[0],
         }
 
-    # Replay closed 5-minute bars strictly chronologically
+    # Replay closed 5-minute bars strictly chronologically to detect triggers
     rng = random.Random(42)  # deterministic seed for 15% fill-failure simulation
-    triggers = []
+    candidate_triggers = []
 
-    for mint, g in by_mint.items():
-        if len(g) < 15:
+    for mint, bars in bars_by_mint.items():
+        if int(bars["snap_count"].sum()) < 15 or len(bars) < 7:
             continue
         migrated_at = meta_by_mint[mint]["migrated_at"]
-
-        # Build closed 5m bars
-        g_pos = g[g["price_usd"] > 0].copy()
-        if len(g_pos) < 10:
-            continue
-        g_pos["bucket"] = g_pos["snapshot_at"].dt.floor("5min")
-        last_bucket = g_pos["bucket"].max()
-        # Exclude the still-open latest bucket
-        closed = g_pos[g_pos["bucket"] < last_bucket]
-        if closed.empty:
+        last_bucket = bars["bucket"].max()
+        closed_bars = bars[bars["bucket"] < last_bucket].reset_index(drop=True)
+        if len(closed_bars) < 6:
             continue
 
-        bars = closed.groupby("bucket").agg(
-            high=("price_usd", "max"),
-            close=("price_usd", "last"),
-            liquidity=("liquidity_usd", "last"),
-            vol1h=("volume_1h_usd", "last"),
-            vol5m=("volume_5m_usd", "max"),
-        ).reset_index()
-
-        if len(bars) < 6:
-            continue
-
-        bars["eff_vol5m"] = pd.to_numeric(bars["vol5m"], errors="coerce").fillna(bars["vol1h"] / 12.0)
-        closes = bars["close"].tolist()
+        closed_bars["eff_vol5m"] = pd.to_numeric(closed_bars["vol5m"], errors="coerce").fillna(closed_bars["vol1h"] / 12.0)
+        closes = closed_bars["close"].tolist()
         rsi = compute_rsi_series(closes, 14)
 
         cum_peak = 0.0
         max_vol5m = 0.0
 
-        for i in range(len(bars)):
-            row = bars.iloc[i]
+        for i in range(len(closed_bars)):
+            row = closed_bars.iloc[i]
             cum_peak = max(cum_peak, float(row["high"]))
             max_vol5m = max(max_vol5m, float(row["eff_vol5m"]))
             if i < 5 or cum_peak <= 0:
@@ -281,30 +313,7 @@ async def run_backtest() -> None:
             rsi_cross = rsi[i] > 35.0 and rsi[i - 1] <= 35.0
 
             if 0.40 <= dd <= 0.70 and vol_ok and rsi_cross:
-                # Found valid EXP-002 trigger on closed 5-minute bar!
-                # Entry per PROTOCOL.md: first recorded snapshot at or after trigger + 5s
-                entry_time = bar_close_time + timedelta(seconds=5)
-                post = g[g["snapshot_at"] >= entry_time]
-                if len(post) < 2:
-                    break
-
-                entry_row = post.iloc[0]
-                entry_p = float(entry_row["price_usd"])
-                entry_liq = float(entry_row["liquidity_usd"])
-                if entry_p <= 0 or entry_liq < MIN_LIQ_USD:
-                    break
-
-                # Horizon exit (up to T + 6h)
-                horizon_end = entry_time + timedelta(hours=6)
-                window = post[post["snapshot_at"] <= horizon_end]
-                exit_row = window.iloc[-1]
-                exit_p = float(exit_row["price_usd"])
-                exit_liq = float(exit_row["liquidity_usd"])
-
-                # Simulate 15% random fill failure per PROTOCOL.md §3
-                filled = rng.random() >= 0.15
-
-                triggers.append({
+                candidate_triggers.append({
                     "mint": mint,
                     "symbol": meta_by_mint[mint]["symbol"],
                     "venue": meta_by_mint[mint]["venue"],
@@ -312,14 +321,79 @@ async def run_backtest() -> None:
                     "trigger_at": bar_close_time,
                     "age_min": age_min,
                     "dd_pct": dd * 100.0,
-                    "entry_p": entry_p,
-                    "entry_liq": entry_liq,
-                    "exit_p": exit_p,
-                    "exit_liq": exit_liq,
-                    "filled": filled,
-                    "post_window": window.iloc[1:],
                 })
                 break  # 1 trade per token per EXP-002
+
+    # Determine only the mints we actually need raw snapshots for (triggers + bar-matched candidate controls)
+    triggered_mints_all = {t["mint"] for t in candidate_triggers}
+    relevant_mints = set(triggered_mints_all)
+    for t in candidate_triggers:
+        trig_t = t["trigger_at"]
+        for cand_mint, cm in meta_by_mint.items():
+            if cand_mint in triggered_mints_all:
+                continue
+            if cm["venue"] != t["venue"] or abs((cm["migrated_at"] - t["migrated_at"]).total_seconds()) > 7200:
+                continue
+            cand_age_min = (trig_t - cm["migrated_at"]).total_seconds() / 60.0
+            if not (t["age_min"] * 0.75 <= cand_age_min <= t["age_min"] * 1.25):
+                continue
+            cand_bars = bars_by_mint.get(cand_mint)
+            if cand_bars is None:
+                continue
+            pit_bars = cand_bars[(cand_bars["bucket"] <= trig_t) & (cand_bars["bucket"] >= trig_t - timedelta(minutes=10))]
+            if pit_bars.empty:
+                continue
+            approx_liq = float(pit_bars.iloc[-1]["liquidity"])
+            if approx_liq > 0:
+                relevant_mints.add(cand_mint)
+
+    by_mint: dict[str, pd.DataFrame] = {}
+    if relevant_mints:
+        raw_rows = await conn.fetch(
+            """
+            SELECT mint_address, snapshot_at, price_usd::float AS price_usd, liquidity_usd::float AS liquidity_usd
+            FROM token_snapshots
+            WHERE mint_address = ANY($1::varchar[])
+            ORDER BY mint_address, snapshot_at ASC
+            """,
+            list(relevant_mints),
+        )
+        raw_df = pd.DataFrame([dict(r) for r in raw_rows])
+        for mint, g in raw_df.groupby("mint_address"):
+            by_mint[mint] = g.sort_values("snapshot_at").reset_index(drop=True)
+    await conn.close()
+
+    triggers = []
+    for cand in candidate_triggers:
+        g = by_mint.get(cand["mint"])
+        if g is None:
+            continue
+        entry_time = cand["trigger_at"] + timedelta(seconds=5)
+        post = g[g["snapshot_at"] >= entry_time]
+        if len(post) < 2:
+            continue
+        entry_row = post.iloc[0]
+        entry_p = float(entry_row["price_usd"])
+        entry_liq = float(entry_row["liquidity_usd"])
+        if entry_p <= 0 or entry_liq < MIN_LIQ_USD:
+            continue
+
+        horizon_end = entry_time + timedelta(hours=6)
+        window = post[post["snapshot_at"] <= horizon_end]
+        exit_row = window.iloc[-1]
+        exit_p = float(exit_row["price_usd"])
+        exit_liq = float(exit_row["liquidity_usd"])
+        filled = rng.random() >= 0.15
+
+        triggers.append({
+            **cand,
+            "entry_p": entry_p,
+            "entry_liq": entry_liq,
+            "exit_p": exit_p,
+            "exit_liq": exit_liq,
+            "filled": filled,
+            "post_window": window.iloc[1:],
+        })
 
     triggered_mints = {t["mint"] for t in triggers}
     print(f"\n1. SIGNAL FREQUENCY & FILL MODEL")

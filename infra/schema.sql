@@ -452,3 +452,68 @@ CREATE TABLE IF NOT EXISTS watched_wallets (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (chat_id, wallet_address)
 );
+
+-- ============================================================================
+-- Deterministic Risk Engine (packages/risk/) & Predictive Shield (packages/shield/)
+-- ============================================================================
+
+-- 22. Persisted Risk Engine State per mode ('paper' | 'live')
+CREATE TABLE IF NOT EXISTS risk_state (
+    mode VARCHAR(16) PRIMARY KEY CHECK (mode IN ('paper', 'live')),
+    working_capital_sol NUMERIC(14, 6) NOT NULL DEFAULT 10.0,
+    peak_equity_sol NUMERIC(14, 6) NOT NULL DEFAULT 10.0,
+    day_start_equity_sol NUMERIC(14, 6) NOT NULL DEFAULT 10.0,
+    day_start_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    halted_until TIMESTAMPTZ,
+    kill_switch_active BOOLEAN NOT NULL DEFAULT FALSE,
+    kill_switch_reason TEXT,
+    total_swept_sol NUMERIC(14, 6) NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 23. Immutable Risk Audit Events (halts, kill switches, manual unlocks, sweeps, rejections)
+CREATE TABLE IF NOT EXISTS risk_events (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    mode VARCHAR(16) NOT NULL CHECK (mode IN ('paper', 'live')),
+    event_type VARCHAR(48) NOT NULL,
+    sleeve VARCHAR(24),
+    details JSONB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_risk_events_time ON risk_events (created_at DESC);
+
+-- 24. Predictive Shield Model Registry (Champion / Challenger walk-forward weights)
+CREATE TABLE IF NOT EXISTS shield_models (
+    model_version VARCHAR(64) PRIMARY KEY,
+    trained_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    status VARCHAR(24) NOT NULL CHECK (status IN ('challenger', 'champion', 'retired')),
+    train_samples INT NOT NULL,
+    oos_samples INT NOT NULL,
+    metrics JSONB NOT NULL,
+    artifact_path TEXT NOT NULL
+);
+
+-- 25. Point-in-Time Predictive Shield Scores (for self-learning audit & outcomes)
+CREATE TABLE IF NOT EXISTS shield_predictions (
+    id BIGSERIAL PRIMARY KEY,
+    mint_address VARCHAR(44) NOT NULL,
+    scored_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    model_version VARCHAR(64) NOT NULL,
+    context VARCHAR(24) NOT NULL CHECK (context IN ('pre_entry', 'mid_trade')),
+    p_rug NUMERIC(6, 4) NOT NULL,
+    p_dump_5m NUMERIC(6, 4) NOT NULL,
+    p_winner_2x NUMERIC(6, 4) NOT NULL,
+    features JSONB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_shield_predictions_mint ON shield_predictions (mint_address, scored_at DESC);
+
+-- 26. Isolated EXP-001 Smart-Money Wallet Cursors (never collides with watched_wallets copy-trade cursors)
+CREATE TABLE IF NOT EXISTS exp001_wallet_cursors (
+    wallet_address VARCHAR(44) PRIMARY KEY,
+    last_signature VARCHAR(128),
+    source VARCHAR(32) NOT NULL DEFAULT 'curated',
+    avg_6h_return NUMERIC(10, 4),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

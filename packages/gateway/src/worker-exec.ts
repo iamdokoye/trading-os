@@ -11,16 +11,18 @@
  *     Jupiter quoted impact vs. constant-product modeled impact.
  */
 import { LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { RiskEngineStore } from "@trading-os/risk";
 import { Redis } from "ioredis";
 import { config } from "./config.js";
 import {
   cancelLimitOrder,
   closeConnections,
   createLimitOrder,
+  dbPool,
   getBotSettings,
   getOpenLimitOrders,
   getOpenPositions,
-  getPortfolioSummary,
+  getPnlBreakdown,
   getPositionById,
   getSnapshotTicksSince,
   getWatchedWallets,
@@ -57,6 +59,13 @@ import {
 import { impliedPriceUsdFromQuote, replayMissedWindow } from "./exit_pricing.js";
 import { auditToken } from "./gatekeeper.js";
 import { resolveToken } from "./parser.js";
+import {
+  buildShieldFeaturesFromToken,
+  loadStaticShieldFeatures,
+  recordShieldPrediction,
+  scoreWithShield,
+  type ShieldFeatures,
+} from "./shield.js";
 import { scanWalletForNewBuys } from "./wallet.js";
 
 interface DexLivePair {
@@ -415,44 +424,92 @@ async function handleManualSellJob(job: ExecJobPayload): Promise<void> {
   );
 }
 
+const riskStore = new RiskEngineStore(dbPool);
+
 async function handleExecJob(job: ExecJobPayload): Promise<void> {
   if (job.action === "SELL") {
     await handleManualSellJob(job);
     return;
   }
 
-  // 1. Check hard risk limits (RULES.md §2) — count distinct open mints so shadow pair counts as 1 slot
-  const [openPositions, portfolio] = await Promise.all([
+  // 1. Deterministic Risk Engine check (packages/risk/ — RULES.md §2, sleeve isolation, drawdown halts)
+  const [openPositions, pnl] = await Promise.all([
     getOpenPositions(),
-    getPortfolioSummary(),
+    getPnlBreakdown(config.executionMode),
   ]);
 
-  const distinctOpenMints = new Set(openPositions.map((p) => p.mintAddress));
-  if (distinctOpenMints.size >= config.maxConcurrentPositions && !distinctOpenMints.has(job.mint)) {
+  const riskDecision = await riskStore.evaluateAndPersistEntry({
+    mode: config.executionMode,
+    mint: job.mint,
+    strategy: job.strategy,
+    requestedSol: job.solAmount,
+    requestedSlippageBps: job.slippageBps,
+    openPositions: openPositions
+      .filter((p) => p.mode === config.executionMode)
+      .map((p) => ({ mintAddress: p.mintAddress, strategy: p.strategy })),
+    totalRealizedPnlSol: pnl.all.pnlSol,
+    dailyRealizedPnlSol: pnl.day.pnlSol,
+  });
+
+  if (!riskDecision.allowed) {
     if (job.sourceOrderId) {
-      await updateLimitOrderStatus(
-        job.sourceOrderId,
-        "failed",
-        `Max concurrent positions (${config.maxConcurrentPositions}) reached`
+      await updateLimitOrderStatus(job.sourceOrderId, "failed", riskDecision.reason);
+    }
+    console.warn(`[risk-engine] Entry blocked for ${job.symbol} (${job.strategy}): ${riskDecision.reason}`);
+    if (riskDecision.triggerKillSwitch || riskDecision.triggerDailyHalt) {
+      await publishAlert(
+        `🚨 *RISK ENGINE ${riskDecision.triggerKillSwitch ? "KILL SWITCH" : "24H HALT"}*\n• ${riskDecision.reason}`
       );
     }
-    console.log(
-      `[bot-3] Skipping ${job.symbol}: max concurrent positions (${config.maxConcurrentPositions} distinct tokens) reached.`
-    );
     return;
   }
 
-  if (portfolio.dailyRealizedPnlSol <= -config.dailyMaxLossSol) {
-    if (job.sourceOrderId) {
-      await updateLimitOrderStatus(job.sourceOrderId, "failed", "Daily drawdown limit breached");
-    }
-    console.warn(
-      `[bot-3] HALTED: daily realized loss (${portfolio.dailyRealizedPnlSol.toFixed(4)} SOL) breached limit (-${config.dailyMaxLossSol} SOL).`
-    );
+  if (riskDecision.sweepRecommendedSol > 0) {
     await publishAlert(
-      `🚨 *BOT 3 RISK HALT*: Daily drawdown limit breached (${portfolio.dailyRealizedPnlSol.toFixed(4)} SOL). New entries paused.`
+      `💰 *PROFIT SWEEP DUE* (${config.executionMode}): *+${riskDecision.sweepRecommendedSol.toFixed(4)} SOL* above working capital threshold ready for cold storage.`
     );
-    return;
+  }
+
+  const approvedSol = riskDecision.approvedSol;
+  const approvedSlippageBps = riskDecision.approvedSlippageBps;
+
+  // 1b. Predictive Shield pre-entry check (never bypasses Gatekeeper; protects against rugs/spoofs)
+  // Skipped for: the exp-002 experiment (both arms must enter on identical signals so the A/B stays clean),
+  // manual trades, and strategies already shield-vetted upstream by vetAndEnqueueSignal with real features.
+  const shieldedUpstream = new Set(["exp-001", "exp-003", "snipe_migration"]);
+  if (
+    job.strategy !== "exp-002" &&
+    job.strategy !== "exp-002-protocol-6h" &&
+    job.strategy !== "manual_tg" &&
+    !shieldedUpstream.has(job.strategy)
+  ) {
+    // Real inputs only: resolve the live token and run the Gatekeeper audit (authorities, holders, LP).
+    const resolvedForShield = await resolveToken(job.mint);
+    if (!resolvedForShield) {
+      console.warn(`[shield] Could not resolve ${job.symbol}; pre-entry shield skipped (no fabricated inputs).`);
+    }
+    const shieldAudit = resolvedForShield ? await auditToken(resolvedForShield) : undefined;
+    const preFeatures: ShieldFeatures | null = resolvedForShield
+      ? buildShieldFeaturesFromToken(resolvedForShield, shieldAudit, 0)
+      : null;
+    const shieldRes = preFeatures ? scoreWithShield(preFeatures) : null;
+    if (preFeatures && shieldRes) {
+      void recordShieldPrediction({
+        mintAddress: job.mint,
+        context: "pre_entry",
+        score: shieldRes,
+        features: preFeatures,
+      });
+    }
+    if (shieldRes?.blockEntry) {
+      if (job.sourceOrderId) {
+        await updateLimitOrderStatus(job.sourceOrderId, "failed", `Shield blocked: ${shieldRes.reasons.join(", ")}`);
+      }
+      console.warn(
+        `[shield] Blocked ${job.symbol} (${job.strategy}): pRug=${(shieldRes.pRug * 100).toFixed(1)}% [${shieldRes.reasons.join(", ")}]`
+      );
+      return;
+    }
   }
 
   // Determine which strategy track(s) to open (never mix protocol 6h hold with managed exits!)
@@ -475,9 +532,9 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
 
   // 2. Fetch live quote & compute both Jupiter impact and constant-product impact
   const solUsd = await getLiveSolUsdPrice();
-  const cpImpactPct = computeConstantProductImpactPct(job.solAmount * solUsd, job.liquidityUsd);
-  const fill = await executeBuyOrder(job.mint, job.solAmount, {
-    slippageBps: job.slippageBps,
+  const cpImpactPct = computeConstantProductImpactPct(approvedSol * solUsd, job.liquidityUsd);
+  const fill = await executeBuyOrder(job.mint, approvedSol, {
+    slippageBps: approvedSlippageBps,
     jitoTipSol: job.jitoTipSol,
   });
 
@@ -487,7 +544,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
       mintAddress: job.mint,
       strategy: job.strategy,
       side: "BUY",
-      solAmount: job.solAmount,
+      solAmount: approvedSol,
       priceT0Usd: job.priceUsd,
       liquidityUsd: job.liquidityUsd,
       jupiterQuotedImpactPct: fill.priceImpactPct || null,
@@ -505,8 +562,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
 
   // Also enforce constant-product depth slippage cap when Jupiter quote reads 0%
   const worstImpactPct = Math.max(fill.priceImpactPct, cpImpactPct);
-  const maxImpactPct =
-    Math.min(config.maxSlippageBps, Math.max(10, job.slippageBps ?? config.maxSlippageBps)) / 100;
+  const maxImpactPct = approvedSlippageBps / 100;
   if (worstImpactPct > maxImpactPct) {
     const errMsg = `Depth impact ${worstImpactPct.toFixed(2)}% (CP=${cpImpactPct.toFixed(2)}%, Jup=${fill.priceImpactPct.toFixed(2)}%) exceeds limit (${maxImpactPct.toFixed(2)}%).`;
     await recordPaperFill({
@@ -514,7 +570,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
       mintAddress: job.mint,
       strategy: job.strategy,
       side: "BUY",
-      solAmount: job.solAmount,
+      solAmount: approvedSol,
       priceT0Usd: job.priceUsd,
       liquidityUsd: job.liquidityUsd,
       jupiterQuotedImpactPct: fill.priceImpactPct,
@@ -541,7 +597,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
       venue: job.venue,
       mode: trackMode,
       strategy: strat,
-      entrySol: job.solAmount,
+      entrySol: approvedSol,
       entryPriceUsd: job.priceUsd,
       entryLiquidityUsd: job.liquidityUsd,
       rawTokensHeld: fill.estimatedTokensOut,
@@ -564,7 +620,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
     mintAddress: job.mint,
     strategy: job.strategy,
     side: "BUY",
-    solAmount: job.solAmount,
+    solAmount: approvedSol,
     priceT0Usd: job.priceUsd,
     liquidityUsd: job.liquidityUsd,
     jupiterQuotedImpactPct: fill.priceImpactPct,
@@ -618,13 +674,13 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
   }
 
   console.log(
-    `[bot-3] ✅ Opened ${openedIds.map((x) => `#${x.id}(${x.strategy})`).join(" + ")}: ${job.symbol} | ${job.solAmount} SOL @ $${job.priceUsd.toPrecision(4)} | JupImpact=${fill.priceImpactPct.toFixed(2)}% CPImpact=${cpImpactPct.toFixed(2)}%`
+    `[bot-3] ✅ Opened ${openedIds.map((x) => `#${x.id}(${x.strategy})`).join(" + ")}: ${job.symbol} | ${approvedSol} SOL @ $${job.priceUsd.toPrecision(4)} | JupImpact=${fill.priceImpactPct.toFixed(2)}% CPImpact=${cpImpactPct.toFixed(2)}%`
   );
 
   await publishAlert(
     `${fill.mode === "paper" ? "🧪" : "⚡"} *BOT 3 OPENED (${fill.mode.toUpperCase()})* — *${job.symbol}*\n` +
       `• *Tracks:* ${openedIds.map((x) => `\`#${x.id} ${x.strategy}\``).join(" & ")}\n` +
-      `• *Entry:* ${job.solAmount} SOL @ $${job.priceUsd.toPrecision(4)}\n` +
+      `• *Entry:* ${approvedSol} SOL @ $${job.priceUsd.toPrecision(4)}\n` +
       `• *Impact:* Jup ${fill.priceImpactPct.toFixed(2)}% | CP Depth ${cpImpactPct.toFixed(2)}% | *Liq:* $${Math.round(job.liquidityUsd).toLocaleString("en-US")}`
   );
 }
@@ -811,6 +867,9 @@ async function evaluateWatchlistAlerts(
   }
 }
 
+const lastMidShieldLogAt = new Map<number, number>();
+const MID_SHIELD_LOG_INTERVAL_MS = 5 * 60 * 1000;
+
 async function runWatcherTick(): Promise<void> {
   const tickStartedAt = new Date();
   const [openPositions, openOrders, watchlist] = await Promise.all([
@@ -890,10 +949,52 @@ async function runWatcherTick(): Promise<void> {
       }
     }
 
-    // 2. Normal live evaluation (Jupiter-implied mark for managed positions).
+    // 2. Normal live evaluation (Jupiter-implied mark + Predictive Shield dump check for managed positions).
     if (!decision) {
       if (!tick) continue;
       tick = await withJupiterMark(pos, tick);
+      // Static features (authorities, holders, socials) come from the real entry-time record; with none
+      // on file we skip shield scoring rather than score fabricated inputs and trigger a false emergency exit.
+      const staticShield =
+        pos.strategy !== "exp-002-protocol-6h" ? await loadStaticShieldFeatures(pos.mintAddress) : null;
+      if (staticShield) {
+        const liqSafe = Math.max(1, tick.liquidityUsd);
+        const liqChg5m =
+          pos.lastLiquidityUsd > 0
+            ? ((tick.liquidityUsd - pos.lastLiquidityUsd) / pos.lastLiquidityUsd) * 100
+            : 0;
+        const liqDdPeak =
+          pos.peakLiquidityUsd > 0
+            ? Math.max(0, ((pos.peakLiquidityUsd - tick.liquidityUsd) / pos.peakLiquidityUsd) * 100)
+            : 0;
+        const priceDdPeak =
+          pos.peakPriceUsd > 0
+            ? Math.max(0, ((pos.peakPriceUsd - tick.priceUsd) / pos.peakPriceUsd) * 100)
+            : 0;
+        const midFeatures: ShieldFeatures = {
+          log_liq_usd: Math.log1p(Math.max(0, tick.liquidityUsd)),
+          ...staticShield,
+          liq_change_5m_pct: liqChg5m,
+          liq_drawdown_peak_pct: liqDdPeak,
+          ret_5m_pct: tick.priceChange5mPct,
+          price_drawdown_peak_pct: priceDdPeak,
+          vol_1h_to_liq_ratio: Math.min(50, (tick.volume5mUsd * 12) / liqSafe),
+          vol_5m_to_liq_ratio: Math.min(20, tick.volume5mUsd / liqSafe),
+          buys_sells_imbalance: (tick.buys5m - tick.sells5m) / (tick.buys5m + tick.sells5m + 1),
+          tx_velocity_5m: Math.min(500, tick.buys5m + tick.sells5m),
+        };
+        tick.shieldScore = scoreWithShield(midFeatures);
+        const lastLog = lastMidShieldLogAt.get(pos.id) ?? 0;
+        if (tick.shieldScore.emergencyExit || Date.now() - lastLog >= MID_SHIELD_LOG_INTERVAL_MS) {
+          lastMidShieldLogAt.set(pos.id, Date.now());
+          void recordShieldPrediction({
+            mintAddress: pos.mintAddress,
+            context: "mid_trade",
+            score: tick.shieldScore,
+            features: midFeatures,
+          });
+        }
+      }
       // Strictly separate pure PROTOCOL 6h hold from managed 5-layer exit engine!
       decision = evaluatorFor(pos.strategy)(pos, tick);
     }
@@ -910,7 +1011,8 @@ async function runWatcherTick(): Promise<void> {
       continue;
     }
 
-    const isEmergency = decision.action === "LIQ_DRAIN_EXIT";
+    const isEmergency =
+      decision.action === "LIQ_DRAIN_EXIT" || decision.action === "PREDICTIVE_DUMP_EXIT";
     const exitPricing = await calculateRealisticExitSol(
       pos,
       decision.sellPctOfOriginal,

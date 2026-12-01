@@ -1,5 +1,6 @@
 import { Connection, PublicKey, type ParsedAccountData } from "@solana/web3.js";
 import { config } from "./config.js";
+import { getJupiterBuyQuote, getJupiterSellQuote } from "./jito.js";
 import type { ResolvedToken } from "./parser.js";
 
 const httpHeaders =
@@ -18,46 +19,213 @@ export interface RugCheckSummary {
   risks: Array<{ name: string; level: string; description?: string }>;
 }
 
+export interface HoneypotSimulationResult {
+  status: "safe" | "honeypot" | "high_tax" | "unverified";
+  buyOk: boolean;
+  sellOk: boolean;
+  roundTripLossPct: number | null;
+  reason: string;
+}
+
 export interface GatekeeperReport {
   passed: boolean;
   checkedAt: Date;
   latencyMs: number;
   mintAuthorityRevoked: boolean | null;
   freezeAuthorityRevoked: boolean | null;
+  tokenProgram: "spl-token" | "token-2022" | "unknown";
+  dangerousExtensions: string[];
   supply: number | null;
   top10ExclVaultPct: number | null;
   poolAgeMinutes: number | null;
   rugCheck: RugCheckSummary;
+  honeypotCheck: HoneypotSimulationResult;
   failures: string[];
   warnings: string[];
+}
+
+const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+interface ParsedMintExtension {
+  extension?: string;
+  state?: Record<string, unknown>;
+}
+
+function inspectToken2022Extensions(extensions: ParsedMintExtension[] | undefined): string[] {
+  if (!Array.isArray(extensions)) return [];
+  const dangerous: string[] = [];
+  for (const ext of extensions) {
+    const name = ext.extension || "";
+    const state = ext.state || {};
+    if (name === "transferHook" && state.programId) {
+      dangerous.push(`transferHook(${String(state.programId).slice(0, 8)}...)`);
+    } else if (name === "permanentDelegate" && state.delegate) {
+      dangerous.push(`permanentDelegate(${String(state.delegate).slice(0, 8)}...)`);
+    } else if (name === "defaultAccountState" && state.accountState === "frozen") {
+      dangerous.push("defaultAccountState(frozen)");
+    } else if (name === "transferFeeConfig") {
+      const newer = (state.newerTransferFee as { transferFeeBasisPoints?: number } | undefined)?.transferFeeBasisPoints ?? 0;
+      const older = (state.olderTransferFee as { transferFeeBasisPoints?: number } | undefined)?.transferFeeBasisPoints ?? 0;
+      const maxFeeBps = Math.max(Number(newer) || 0, Number(older) || 0);
+      if (maxFeeBps > 500) {
+        dangerous.push(`transferFee(${(maxFeeBps / 100).toFixed(1)}%)`);
+      }
+    }
+  }
+  return dangerous;
 }
 
 async function checkOnChainMint(mintPubkey: PublicKey): Promise<{
   mintAuthorityRevoked: boolean | null;
   freezeAuthorityRevoked: boolean | null;
+  tokenProgram: "spl-token" | "token-2022" | "unknown";
+  dangerousExtensions: string[];
   supply: number | null;
 }> {
   try {
     const info = await solanaConnection.getParsedAccountInfo(mintPubkey);
+    const owner = info.value?.owner?.toBase58() || "";
+    const tokenProgram =
+      owner === TOKEN_2022_PROGRAM ? "token-2022" : owner ? "spl-token" : "unknown";
     const data = info.value?.data;
     if (!data || !("parsed" in data)) {
-      return { mintAuthorityRevoked: null, freezeAuthorityRevoked: null, supply: null };
+      return {
+        mintAuthorityRevoked: null,
+        freezeAuthorityRevoked: null,
+        tokenProgram,
+        dangerousExtensions: [],
+        supply: null,
+      };
     }
     const parsed = (data as ParsedAccountData).parsed?.info;
     if (!parsed) {
-      return { mintAuthorityRevoked: null, freezeAuthorityRevoked: null, supply: null };
+      return {
+        mintAuthorityRevoked: null,
+        freezeAuthorityRevoked: null,
+        tokenProgram,
+        dangerousExtensions: [],
+        supply: null,
+      };
     }
     const decimals = Number(parsed.decimals || 0);
     const rawSupply = Number(parsed.supply || 0);
     const uiSupply = decimals > 0 ? rawSupply / Math.pow(10, decimals) : rawSupply;
+    const dangerousExtensions =
+      tokenProgram === "token-2022"
+        ? inspectToken2022Extensions(parsed.extensions as ParsedMintExtension[] | undefined)
+        : [];
 
     return {
       mintAuthorityRevoked: parsed.mintAuthority === null,
       freezeAuthorityRevoked: parsed.freezeAuthority === null,
+      tokenProgram,
+      dangerousExtensions,
       supply: uiSupply,
     };
   } catch {
-    return { mintAuthorityRevoked: null, freezeAuthorityRevoked: null, supply: null };
+    return {
+      mintAuthorityRevoked: null,
+      freezeAuthorityRevoked: null,
+      tokenProgram: "unknown",
+      dangerousExtensions: [],
+      supply: null,
+    };
+  }
+}
+
+/**
+ * Simulates a live Jupiter buy -> reverse sell round-trip to detect non-sellable
+ * honeypots or hidden extreme transfer taxes before committing real SOL.
+ * Uses a 0.02 SOL (~$3) probe so thin legitimate pools don't trip artificial slippage.
+ */
+export async function simulateRoundTrip(
+  mint: string,
+  probeSol = 0.02
+): Promise<HoneypotSimulationResult> {
+  if (mint === "So11111111111111111111111111111111111111112") {
+    return { status: "safe", buyOk: true, sellOk: true, roundTripLossPct: 0, reason: "Native SOL" };
+  }
+
+  let buyOutAmount = "";
+  try {
+    const buyQuote = await getJupiterBuyQuote(mint, probeSol, config.maxSlippageBps);
+    buyOutAmount = buyQuote.outAmount || "";
+    if (!buyOutAmount || BigInt(buyOutAmount) <= BigInt(0)) {
+      return {
+        status: "unverified",
+        buyOk: false,
+        sellOk: false,
+        roundTripLossPct: null,
+        reason: "No buy route available for probe quote.",
+      };
+    }
+  } catch (err) {
+    return {
+      status: "unverified",
+      buyOk: false,
+      sellOk: false,
+      roundTripLossPct: null,
+      reason: `Buy quote unavailable: ${(err as Error).message.slice(0, 80)}`,
+    };
+  }
+
+  try {
+    const sellQuote = await getJupiterSellQuote(mint, buyOutAmount, config.maxSlippageBps);
+    const backLamports = Number(sellQuote.outAmount || 0);
+    if (!Number.isFinite(backLamports) || backLamports <= 0) {
+      return {
+        status: "honeypot",
+        buyOk: true,
+        sellOk: false,
+        roundTripLossPct: 100,
+        reason: "Buy route exists but reverse sell returned 0 SOL (honeypot).",
+      };
+    }
+
+    const probeLamports = probeSol * 1_000_000_000;
+    const roundTripLossPct = Number((((probeLamports - backLamports) / probeLamports) * 100).toFixed(2));
+    if (roundTripLossPct > 18) {
+      return {
+        status: "high_tax",
+        buyOk: true,
+        sellOk: true,
+        roundTripLossPct,
+        reason: `Round-trip loss ${roundTripLossPct}% exceeds 18% safety cap (hidden tax / illiquid route).`,
+      };
+    }
+
+    return {
+      status: "safe",
+      buyOk: true,
+      sellOk: true,
+      roundTripLossPct,
+      reason: `Round-trip verified (${roundTripLossPct}% spread/fee).`,
+    };
+  } catch (err) {
+    const msg = (err as Error).message;
+    // Only treat explicit Jupiter no-route / untradable token errors on the reverse sell as a honeypot;
+    // transient 429/5xx/network errors remain 'unverified'.
+    if (
+      msg.includes("COULD_NOT_FIND_ANY_ROUTE") ||
+      msg.includes("NO_ROUTES_FOUND") ||
+      msg.includes("ROUTE_NOT_FOUND") ||
+      msg.includes("TOKEN_NOT_TRADABLE")
+    ) {
+      return {
+        status: "honeypot",
+        buyOk: true,
+        sellOk: false,
+        roundTripLossPct: 100,
+        reason: `Buy succeeded but reverse sell route rejected: ${msg.slice(0, 90)}`,
+      };
+    }
+    return {
+      status: "unverified",
+      buyOk: true,
+      sellOk: false,
+      roundTripLossPct: null,
+      reason: `Reverse sell quote unverified: ${msg.slice(0, 80)}`,
+    };
   }
 }
 
@@ -121,24 +289,49 @@ async function fetchRugCheck(mint: string): Promise<RugCheckSummary> {
   }
 }
 
+export interface AuditOptions {
+  /** When true (e.g. snipes), an unverified round-trip honeypot check fails closed instead of warning. */
+  requireHoneypotVerified?: boolean;
+}
+
 /**
  * Deterministic Gatekeeper Audit enforcing docs/RULES.md §2 & calibrated EXP-002 thresholds.
  */
-export async function auditToken(token: ResolvedToken): Promise<GatekeeperReport> {
+export async function auditToken(
+  token: ResolvedToken,
+  options: AuditOptions = {}
+): Promise<GatekeeperReport> {
   const t0 = Date.now();
   const mintPubkey = new PublicKey(token.mint);
 
-  // Run all on-chain RPC + RugCheck queries concurrently with strict timeouts
-  const [mintCheck, top10ExclVaultPct, rugCheck] = await Promise.all([
+  // Run all on-chain RPC, RugCheck, and round-trip honeypot queries concurrently with strict timeouts
+  const [mintCheck, top10ExclVaultPct, rugCheck, honeypotCheck] = await Promise.all([
     withTimeout(checkOnChainMint(mintPubkey), 3000, {
       mintAuthorityRevoked: null,
       freezeAuthorityRevoked: null,
+      tokenProgram: "unknown" as const,
+      dangerousExtensions: [],
       supply: null,
     }),
     withTimeout(checkTop10Concentration(mintPubkey, null), 3000, null),
     token.isBondingCurve
       ? Promise.resolve<RugCheckSummary>({ status: "unindexed", score: null, risks: [] })
       : fetchRugCheck(token.mint),
+    token.isBondingCurve
+      ? Promise.resolve<HoneypotSimulationResult>({
+          status: "unverified",
+          buyOk: false,
+          sellOk: false,
+          roundTripLossPct: null,
+          reason: "Skipped round-trip quote on bonding curve.",
+        })
+      : withTimeout(simulateRoundTrip(token.mint), 4500, {
+          status: "unverified" as const,
+          buyOk: false,
+          sellOk: false,
+          roundTripLossPct: null,
+          reason: "Round-trip simulation timed out.",
+        }),
   ]);
 
   const poolAgeMinutes = token.pairCreatedAt
@@ -153,7 +346,7 @@ export async function auditToken(token: ResolvedToken): Promise<GatekeeperReport
     failures.push("Bonding curve token (not yet migrated to AMM pool)");
   }
 
-  // 2. Authorities check
+  // 2. Authorities & Token-2022 dangerous extensions check
   if (mintCheck.mintAuthorityRevoked === false) {
     failures.push("Mint authority is NOT revoked");
   } else if (mintCheck.mintAuthorityRevoked === null) {
@@ -164,6 +357,21 @@ export async function auditToken(token: ResolvedToken): Promise<GatekeeperReport
     failures.push("Freeze authority is NOT revoked (honeypot risk)");
   } else if (mintCheck.freezeAuthorityRevoked === null) {
     warnings.push("Could not verify freeze authority via RPC");
+  }
+
+  if (mintCheck.dangerousExtensions.length > 0) {
+    failures.push(`Dangerous Token-2022 extensions: ${mintCheck.dangerousExtensions.join(", ")}`);
+  }
+
+  // 3. Round-trip Honeypot / Hidden Tax check
+  if (honeypotCheck.status === "honeypot" || honeypotCheck.status === "high_tax") {
+    failures.push(honeypotCheck.reason);
+  } else if (honeypotCheck.status === "unverified") {
+    if (options.requireHoneypotVerified) {
+      failures.push(`Honeypot check unverified (strict fail-closed): ${honeypotCheck.reason}`);
+    } else {
+      warnings.push(honeypotCheck.reason);
+    }
   }
 
   // 3. Liquidity check
@@ -203,10 +411,13 @@ export async function auditToken(token: ResolvedToken): Promise<GatekeeperReport
     latencyMs: Date.now() - t0,
     mintAuthorityRevoked: mintCheck.mintAuthorityRevoked,
     freezeAuthorityRevoked: mintCheck.freezeAuthorityRevoked,
+    tokenProgram: mintCheck.tokenProgram,
+    dangerousExtensions: mintCheck.dangerousExtensions,
     supply: mintCheck.supply,
     top10ExclVaultPct,
     poolAgeMinutes,
     rugCheck,
+    honeypotCheck,
     failures,
     warnings,
   };

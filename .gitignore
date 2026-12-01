@@ -16,7 +16,7 @@ __pycache__/
 venv/
 
 # Node / TypeScript
-node_modules/
+node_modules
 dist/
 
 # OS / editor
