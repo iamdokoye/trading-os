@@ -8,17 +8,21 @@
  * `unlock` re-baselines peak / day-start equity to current equity so the same drawdown
  * does not immediately re-trip the kill switch.
  */
-import { RiskEngineStore } from "@trading-os/risk";
+import { computeUnrealizedPnlSol, RiskEngineStore } from "@trading-os/risk";
 import { config } from "./config.js";
-import { closeConnections, dbPool, getPnlBreakdown } from "./db.js";
+import { closeConnections, dbPool, getOpenPositions, getPnlBreakdown } from "./db.js";
 
 async function main(): Promise<void> {
   const [cmd, ...args] = process.argv.slice(2);
   const mode = config.executionMode;
   const store = new RiskEngineStore(dbPool);
-  const state = await store.ensureState(mode);
-  const pnl = await getPnlBreakdown(mode);
-  const equity = Math.max(0.01, state.workingCapitalSol + pnl.all.pnlSol - state.totalSweptSol);
+  const [state, pnl, openPositions] = await Promise.all([
+    store.ensureState(mode),
+    getPnlBreakdown(mode),
+    getOpenPositions(),
+  ]);
+  const unrealized = computeUnrealizedPnlSol(openPositions.filter((p) => p.mode === mode));
+  const equity = Math.max(0.01, state.workingCapitalSol + pnl.all.pnlSol + unrealized - state.totalSweptSol);
 
   switch (cmd) {
     case "status": {

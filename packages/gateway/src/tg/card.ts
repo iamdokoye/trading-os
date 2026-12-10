@@ -24,6 +24,7 @@ import {
   link,
 } from "./format.js";
 import { computePositionPnl } from "./pnl.js";
+import { inspectMetadataUrl } from "./url_safety.js";
 
 export interface CardContext {
   dbHist: DbTokenHistory;
@@ -44,6 +45,14 @@ function txLine(label: string, t?: { buys?: number; sells?: number }): string | 
   return `${label} ${fmtCount(b)}🟢/${fmtCount(s)}🔴`;
 }
 
+function formatMetadataLink(label: string, rawUrl: string): string {
+  const check = inspectMetadataUrl(rawUrl);
+  if (check.safe && check.normalizedUrl) {
+    return link(label, check.normalizedUrl);
+  }
+  return `⚠️ ${esc(label)} (blocked: ${esc(check.reason ?? "unsafe")})`;
+}
+
 export function socialLinks(token: ResolvedToken): string[] {
   const out: string[] = [];
   const info = token.rawPair?.info;
@@ -51,10 +60,10 @@ export function socialLinks(token: ResolvedToken): string[] {
     if (!s.url) continue;
     const t = (s.type || "").toLowerCase();
     const label = t === "twitter" ? "𝕏" : t === "telegram" ? "TG" : t === "discord" ? "Discord" : s.type || "Link";
-    out.push(link(label, s.url));
+    out.push(formatMetadataLink(label, s.url));
   }
   for (const w of info?.websites ?? []) {
-    if (w.url) out.push(link("Web", w.url));
+    if (w.url) out.push(formatMetadataLink("Web", w.url));
   }
   return out;
 }
@@ -189,8 +198,8 @@ export function buildTokenKeyboard(
   }
 
   kb.text(opts.live ? "⏹ Stop live" : "🔴 Live 2m", `live:${m}`).text("🔄 Refresh", `ref:${m}`).row();
-  kb.text("👁 Watch", `wat:${m}`);
-  if (!dbHist.isTracked) kb.text("📊 Track 6h", `track:${m}`);
+  kb.text("👁 Watch", `wat:${m}`).text("📊 Chart", `chart:${m}`);
+  if (!dbHist.isTracked) kb.text("📡 Track 6h", `track:${m}`);
   kb.row();
 
   if (token.dexScreenerUrl) kb.url("DexScreener", token.dexScreenerUrl);

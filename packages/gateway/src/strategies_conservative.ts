@@ -79,6 +79,133 @@ export function evaluateExp003Breakout(bars: Bar15m[]): Exp003Signal {
   };
 }
 
+export interface CompressionBreakoutSignal {
+  triggered: boolean;
+  compressionRangePct: number;
+  compressionRatio: number;
+  volMultiple: number;
+  buyerMultiple: number;
+  breakoutLevel: number;
+  invalidationLevel: number;
+  reason: string;
+}
+
+/**
+ * Pure closed-bar evaluator for EXP-004 (Volatility Compression + Volume/Buyer Breakout):
+ *  1. Trailing 4h (16x 15m bars) is tightly compressed in price range (<= 12% range, or <= 55% of baseline bar range & <= 20%)
+ *  2. Quiet volume precondition when >= 20 prior bars exist (4h mean < trailing baseline median)
+ *  3. Latest closed 15m bar breaks out above the 4h compression high with >= 3.0x volume and >= 2.5x unique buyers
+ *  4. Exposes explicit breakout & invalidation (compression low) levels for chart & risk inspection
+ */
+export function evaluateCompressionBreakout(bars: Bar15m[]): CompressionBreakoutSignal {
+  if (bars.length < 17) {
+    return {
+      triggered: false,
+      compressionRangePct: 0,
+      compressionRatio: 1,
+      volMultiple: 0,
+      buyerMultiple: 0,
+      breakoutLevel: 0,
+      invalidationLevel: 0,
+      reason: "Insufficient 15m history",
+    };
+  }
+
+  const latest = bars[bars.length - 1];
+  const prior = bars.slice(0, -1);
+  const trailing4h = prior.slice(-16);
+
+  const compHigh = Math.max(...trailing4h.map((b) => Math.max(b.open, b.close)));
+  const compLow = Math.min(...trailing4h.map((b) => Math.min(b.open, b.close)));
+  const compRangePct = compLow > 0 ? ((compHigh - compLow) / compLow) * 100 : 999;
+
+  const meanVol4h = trailing4h.reduce((s, b) => s + b.volume15m, 0) / trailing4h.length;
+  const meanBuys4h = trailing4h.reduce((s, b) => s + b.buys15m, 0) / trailing4h.length;
+
+  const meanBodyPct = (arr: Bar15m[]) =>
+    arr.reduce((s, b) => s + (b.open > 0 ? Math.abs(b.close - b.open) / b.open : 0), 0) /
+    Math.max(1, arr.length);
+
+  const body4h = meanBodyPct(trailing4h);
+  const earlierBaseline = prior.length >= 32 ? prior.slice(-96, -16) : prior;
+  const bodyBase = meanBodyPct(earlierBaseline);
+  const compressionRatio = bodyBase > 0 ? body4h / bodyBase : 1;
+
+  if (meanVol4h <= 0 || meanBuys4h <= 0 || compHigh <= 0 || compLow <= 0) {
+    return {
+      triggered: false,
+      compressionRangePct: Number(compRangePct.toFixed(2)),
+      compressionRatio: Number(compressionRatio.toFixed(2)),
+      volMultiple: 0,
+      buyerMultiple: 0,
+      breakoutLevel: compHigh,
+      invalidationLevel: compLow,
+      reason: "Zero trailing activity",
+    };
+  }
+
+  const volMultiple = latest.volume15m / meanVol4h;
+  const buyerMultiple = latest.buys15m / meanBuys4h;
+
+  const isTightBand = compRangePct <= 12.0;
+  const isRelativeSqueeze = prior.length >= 32 && compressionRatio <= 0.55 && compRangePct <= 20.0;
+  if (!isTightBand && !isRelativeSqueeze) {
+    return {
+      triggered: false,
+      compressionRangePct: Number(compRangePct.toFixed(2)),
+      compressionRatio: Number(compressionRatio.toFixed(2)),
+      volMultiple: Number(volMultiple.toFixed(2)),
+      buyerMultiple: Number(buyerMultiple.toFixed(2)),
+      breakoutLevel: compHigh,
+      invalidationLevel: compLow,
+      reason: "Price range not compressed",
+    };
+  }
+
+  const sortedBaselineVol = prior
+    .slice(-672)
+    .map((b) => b.volume15m)
+    .sort((a, b) => a - b);
+  const medianBaselineVol = sortedBaselineVol[Math.floor(sortedBaselineVol.length / 2)] ?? 0;
+  if (sortedBaselineVol.length >= 20 && meanVol4h >= medianBaselineVol) {
+    return {
+      triggered: false,
+      compressionRangePct: Number(compRangePct.toFixed(2)),
+      compressionRatio: Number(compressionRatio.toFixed(2)),
+      volMultiple: Number(volMultiple.toFixed(2)),
+      buyerMultiple: Number(buyerMultiple.toFixed(2)),
+      breakoutLevel: compHigh,
+      invalidationLevel: compLow,
+      reason: "Not in quiet volume precondition",
+    };
+  }
+
+  const brokeHigh = latest.close > compHigh && latest.close > latest.open;
+  if (brokeHigh && volMultiple >= 3.0 && buyerMultiple >= 2.5) {
+    return {
+      triggered: true,
+      compressionRangePct: Number(compRangePct.toFixed(2)),
+      compressionRatio: Number(compressionRatio.toFixed(2)),
+      volMultiple: Number(volMultiple.toFixed(2)),
+      buyerMultiple: Number(buyerMultiple.toFixed(2)),
+      breakoutLevel: compHigh,
+      invalidationLevel: compLow,
+      reason: `EXP-004 Compression Breakout: range=${compRangePct.toFixed(1)}%, ratio=${compressionRatio.toFixed(2)}x, vol=${volMultiple.toFixed(1)}x, buyers=${buyerMultiple.toFixed(1)}x`,
+    };
+  }
+
+  return {
+    triggered: false,
+    compressionRangePct: Number(compRangePct.toFixed(2)),
+    compressionRatio: Number(compressionRatio.toFixed(2)),
+    volMultiple: Number(volMultiple.toFixed(2)),
+    buyerMultiple: Number(buyerMultiple.toFixed(2)),
+    breakoutLevel: compHigh,
+    invalidationLevel: compLow,
+    reason: "Compression breakout thresholds not met",
+  };
+}
+
 /**
  * Pure rolling-window evaluator for EXP-001 (Smart Money Confluence):
  * Triggers when >= minWallets distinct smart-money wallets buy the same mint within windowMs.

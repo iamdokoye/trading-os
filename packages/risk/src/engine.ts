@@ -83,6 +83,31 @@ export interface EntryRiskDecision {
 }
 
 /**
+ * Computes mark-to-market unrealized PnL (in SOL) across open positions.
+ */
+export function computeUnrealizedPnlSol(
+  openPositions: Array<{
+    entrySol: number;
+    remainingPct: number;
+    entryPriceUsd: number;
+    lastPriceUsd: number;
+    realizedSol: number;
+  }>
+): number {
+  let total = 0;
+  for (const p of openPositions) {
+    if (p.entrySol <= 0) continue;
+    const remFrac = Math.max(0, Math.min(1, p.remainingPct / 100));
+    const remBasis = p.entrySol * remFrac;
+    const ratio =
+      p.entryPriceUsd > 0 && p.lastPriceUsd > 0 ? p.lastPriceUsd / p.entryPriceUsd : 1;
+    const markValue = remBasis * ratio;
+    total += p.realizedSol + markValue - p.entrySol;
+  }
+  return Number(total.toFixed(6));
+}
+
+/**
  * Classifies a strategy identifier into its risk sleeve.
  */
 export function classifySleeve(strategy: string): TradingSleeve {

@@ -13,12 +13,15 @@ import { config } from "./config.js";
 import {
   closeConnections,
   dbPool,
+  getRecentSymbolCollisionCount,
   hasPositionForMint,
   publishAlert,
   pushToExecQueue,
+  recordGatekeeperAudit,
+  redis,
 } from "./db.js";
 import { resolveToken } from "./parser.js";
-import { auditToken } from "./gatekeeper.js";
+import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
 import { scanExp001Confluence, scanExp003Breakouts } from "./strategies_conservative.js";
 import { buildShieldFeaturesFromToken, recordShieldPrediction, scoreWithShield } from "./shield.js";
 
@@ -221,6 +224,18 @@ async function scanExp002Candidates(): Promise<void> {
     }
 
     const audit = await auditToken(resolved);
+    const gkFlags = extractGatekeeperFlags(audit);
+    void recordGatekeeperAudit({
+      mintAddress: resolved.mint,
+      poolAddress: resolved.poolAddress,
+      source: "exp-002",
+      passed: audit.passed,
+      priceUsd: resolved.priceUsd,
+      liquidityUsd: resolved.liquidityUsd,
+      failureFlags: gkFlags.failureFlags,
+      warningFlags: gkFlags.warningFlags,
+      latencyMs: audit.latencyMs,
+    });
     if (!audit.passed) {
       console.log(
         `[bot-2] Rejected ${resolved.symbol} (${mint.slice(0, 8)}...): ${audit.failures.join("; ")}`
@@ -246,7 +261,8 @@ async function scanExp002Candidates(): Promise<void> {
     // Predictive Shield filter on managed track (protocol track still logged cleanly)
     // EXP-002 is an A/B experiment: the shield is observe-only here (logged, never blocks) so both arms
     // enter on identical signals. The record also supplies real static features for mid-trade scoring.
-    const shieldFeatures = buildShieldFeaturesFromToken(resolved, audit, 0);
+    const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
+    const shieldFeatures = buildShieldFeaturesFromToken(resolved, audit, copycatCount);
     const shield = scoreWithShield(shieldFeatures);
     void recordShieldPrediction({
       mintAddress: resolved.mint,
@@ -320,6 +336,7 @@ async function runPriorityQueueLoop(stopSignal: { stopped: boolean }): Promise<v
 
 async function runScannerLoop(stopSignal: { stopped: boolean }): Promise<void> {
   while (!stopSignal.stopped) {
+    void redis.set("hb:bot2:vet", new Date().toISOString(), "EX", 180).catch(() => {});
     try {
       await scanExp002Candidates();
       await scanExp001Confluence();

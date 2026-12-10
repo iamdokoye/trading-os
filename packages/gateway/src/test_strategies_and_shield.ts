@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { evaluateExitDecision, type OpenPositionState } from "./exit_analyzer.js";
+import { analyzeSlotClustering, extractGatekeeperFlags, type GatekeeperReport } from "./gatekeeper.js";
 import {
   clearStaticShieldCache,
   extractTokenTextSignals,
@@ -8,7 +9,12 @@ import {
   scoreWithShield,
   type ShieldFeatures,
 } from "./shield.js";
-import { evaluateExp001Confluence, evaluateExp003Breakout, type Bar15m } from "./strategies_conservative.js";
+import {
+  evaluateCompressionBreakout,
+  evaluateExp001Confluence,
+  evaluateExp003Breakout,
+  type Bar15m,
+} from "./strategies_conservative.js";
 import { evaluateSnipeVelocity } from "./worker-snipe.js";
 import type { ResolvedToken } from "./parser.js";
 
@@ -114,6 +120,16 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   // Mixed-script homoglyph ("SОL") triggers spoof; legitimate CJK/accented ticker does not
   assert.equal(extractTokenTextSignals("SОL", "Fake Sol", false).has_unicode_spoof, 1);
   assert.equal(extractTokenTextSignals("NEKO猫", "Café Cat", true).has_unicode_spoof, 0);
+
+  // Slot-0 bundle forensics
+  const bundled = analyzeSlotClustering([100, 100, 100, 100, 101, 105], true);
+  assert.equal(bundled.checked, true);
+  assert.equal(bundled.highRisk, true);
+  assert.equal(bundled.slot0Count, 4);
+
+  const organic = analyzeSlotClustering([100, 102, 104, 107, 110], true);
+  assert.equal(organic.checked, true);
+  assert.equal(organic.highRisk, false);
 }
 
 // 3. EXP-003 Volume & Buyer Breakout
@@ -185,7 +201,33 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   };
   const vel = evaluateSnipeVelocity(tok);
   assert.equal(vel.eligible, true);
-  assert.ok(vel.dynamicJitoTipSol >= 0.002);
+  assert.ok(vel.dynamicJitoTipSol >= 0.0005 && vel.dynamicJitoTipSol <= 0.0012);
+
+  // minWinner2xProb gate blocks low-upside setups even if pRug is acceptable
+  const flatFeatures: ShieldFeatures = {
+    log_liq_usd: Math.log1p(120_000),
+    liq_to_fdv_ratio: 0.5,
+    liq_change_5m_pct: 0,
+    liq_drawdown_peak_pct: 0,
+    ret_5m_pct: 0,
+    price_drawdown_peak_pct: 0,
+    vol_1h_to_liq_ratio: 0.2,
+    vol_5m_to_liq_ratio: 0.05,
+    buys_sells_imbalance: 0,
+    tx_velocity_5m: 5,
+    top_10_holder_pct: 15,
+    mint_revoked: 1,
+    freeze_revoked: 1,
+    lp_burned_or_locked: 1,
+    ...extractTokenTextSignals("FLAT", "Flat Token", true, 0),
+  };
+  const blockedLowUpside = scoreWithShield(flatFeatures, {
+    maxRugProb: 0.85,
+    emergencyDumpProb: 0.88,
+    minWinner2xProb: 0.35,
+  });
+  assert.equal(blockedLowUpside.blockEntry, true);
+  assert.ok(blockedLowUpside.reasons.some((r) => r.startsWith("low_upside_prob")));
 }
 
 // ── Static shield features: real entry-time values only, never fabricated ──
@@ -264,6 +306,92 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     throw new Error("db down");
   };
   assert.equal(await loadStaticShieldFeatures("MintErr", boom), null);
+}
+
+// 5. EXP-004 Volatility Compression + Breakout
+{
+  const t0 = Date.now() - 40 * 15 * 60 * 1000;
+  const compBars: Bar15m[] = [];
+  // Earlier volatile bars (wide bars, higher median volume)
+  for (let i = 0; i < 20; i++) {
+    compBars.push({
+      bucketMs: t0 + i * 900_000,
+      open: 1.0,
+      close: i % 2 === 0 ? 1.18 : 0.92,
+      liquidity: 100_000,
+      volume15m: 25_000,
+      buys15m: 25,
+    });
+  }
+  // Trailing 4h (16 bars) coiled tightly between 1.00 and 1.05 with quiet volume
+  for (let i = 20; i < 36; i++) {
+    compBars.push({
+      bucketMs: t0 + i * 900_000,
+      open: 1.01,
+      close: i % 2 === 0 ? 1.04 : 1.02,
+      liquidity: 100_000,
+      volume15m: 4_000,
+      buys15m: 6,
+    });
+  }
+  // Closed breakout bar above compHigh=1.04 with >=3x vol & >=2.5x buys
+  compBars.push({
+    bucketMs: t0 + 36 * 900_000,
+    open: 1.03,
+    close: 1.12,
+    liquidity: 108_000,
+    volume15m: 16_000,
+    buys15m: 18,
+  });
+
+  const sig = evaluateCompressionBreakout(compBars);
+  assert.equal(sig.triggered, true);
+  assert.ok(sig.compressionRangePct <= 12);
+  assert.equal(sig.breakoutLevel, 1.04);
+  assert.equal(sig.invalidationLevel, 1.01);
+
+  // Rejects when trailing 4h range is too wide (uncompressed)
+  const wideBars = compBars.map((b, idx) =>
+    idx >= 20 && idx < 36 ? { ...b, open: 0.9, close: 1.25 } : b
+  );
+  const noComp = evaluateCompressionBreakout(wideBars);
+  assert.equal(noComp.triggered, false);
+  assert.match(noComp.reason, /compressed/);
+}
+
+// 6. Gatekeeper canonical flag extraction
+{
+  const gkReport: GatekeeperReport = {
+    passed: false,
+    checkedAt: new Date(),
+    latencyMs: 120,
+    mintAuthorityRevoked: false,
+    freezeAuthorityRevoked: true,
+    tokenProgram: "token-2022",
+    dangerousExtensions: ["transferHook(abc...)"],
+    supply: 1_000_000,
+    top10ExclVaultPct: 45,
+    poolAgeMinutes: 5,
+    rugCheck: { status: "ok", score: 500, risks: [{ name: "Top holders", level: "danger" }] },
+    honeypotCheck: { status: "honeypot", buyOk: true, sellOk: false, roundTripLossPct: null, reason: "Cannot sell (honeypot)" },
+    failures: [
+      "Mint authority is NOT revoked",
+      "Dangerous Token-2022 extensions: transferHook(abc...)",
+      "Cannot sell (honeypot)",
+      "Top-10 non-vault holders 45% > 30% max",
+      "Pool age 5m < 15m minimum (block-0 PVP zone)",
+    ],
+    warnings: ["RugCheck danger flags: Top holders"],
+  };
+  const flags = extractGatekeeperFlags(gkReport);
+  assert.deepEqual(flags.failureFlags, [
+    "mint_not_revoked",
+    "token2022_dangerous_ext",
+    "honeypot",
+    "top10_concentration",
+    "pool_too_young",
+  ]);
+  assert.deepEqual(flags.warningFlags, ["rugcheck_danger"]);
 }
 
 console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

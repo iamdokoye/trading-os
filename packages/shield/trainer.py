@@ -163,6 +163,35 @@ def extract_metadata_features(
     }
 
 
+def compute_weight_deltas(
+    prev_heads: dict[str, Any],
+    new_heads: dict[str, Any],
+    feature_names: list[str] = FEATURE_NAMES,
+    top_k: int = 5,
+) -> dict[str, list[dict[str, Any]]]:
+    """Computes per-head largest feature weight changes between incumbent and challenger."""
+    deltas: dict[str, list[dict[str, Any]]] = {}
+    for target, new_head in new_heads.items():
+        old_head = prev_heads.get(target) if isinstance(prev_heads, dict) else None
+        old_w = old_head.get("weights", []) if isinstance(old_head, dict) else []
+        new_w = new_head.get("weights", [])
+        rows = []
+        for i, fname in enumerate(feature_names):
+            w_old = float(old_w[i]) if i < len(old_w) else 0.0
+            w_new = float(new_w[i]) if i < len(new_w) else 0.0
+            diff = w_new - w_old
+            rows.append({
+                "feature": fname,
+                "old_weight": round(w_old, 4),
+                "new_weight": round(w_new, 4),
+                "delta": round(diff, 4),
+                "abs_delta": abs(diff),
+            })
+        rows.sort(key=lambda r: r["abs_delta"], reverse=True)
+        deltas[target] = [{k: v for k, v in r.items() if k != "abs_delta"} for r in rows[:top_k]]
+    return deltas
+
+
 async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
     """Extracts point-in-time feature rows & future outcome labels from PostgreSQL."""
     conn = await asyncpg.connect(db_url)
@@ -432,44 +461,78 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
     champion_status = "challenger"
     incumbent_avg_auc = 0.0
     incumbent_avg_brier = 1.0
+    incumbent_metrics_same_oos: dict[str, Any] | None = None
     incumbent_compatible = False
+    prev_heads: dict[str, Any] = {}
+    prev_version: str | None = None
 
     if CHAMPION_PATH.exists():
         try:
             prev = json.loads(CHAMPION_PATH.read_text())
+            prev_version = prev.get("model_version")
             if prev.get("schema_version") == 2 and prev.get("feature_names") == FEATURE_NAMES:
                 prev_heads = prev.get("heads", {})
                 aucs = []
                 briers = []
+                inc_m: dict[str, Any] = {}
                 for t in targets:
                     if t in prev_heads:
                         y_oos = oos_df[t].to_numpy(dtype=float)
                         p_inc = predict_logistic(prev_heads[t], X_oos)
-                        aucs.append(compute_roc_auc(y_oos, p_inc))
-                        briers.append(float(np.mean((p_inc - y_oos) ** 2)))
+                        t_auc = compute_roc_auc(y_oos, p_inc)
+                        t_brier = float(np.mean((p_inc - y_oos) ** 2))
+                        aucs.append(t_auc)
+                        briers.append(t_brier)
+                        inc_m[t] = {"oos_auc": round(t_auc, 4), "oos_brier": round(t_brier, 4)}
                 if len(aucs) == len(targets):
                     incumbent_avg_auc = float(np.mean(aucs))
                     incumbent_avg_brier = float(np.mean(briers))
+                    incumbent_metrics_same_oos = inc_m
                     incumbent_compatible = True
         except Exception:
             incumbent_compatible = False
+
+    weight_deltas = compute_weight_deltas(prev_heads, trained_heads, FEATURE_NAMES)
+    metric_deltas = {
+        "prev_champion": prev_version,
+        "avg_oos_auc_delta": round(avg_auc - incumbent_avg_auc, 4) if incumbent_compatible else None,
+        "avg_oos_brier_delta": round(avg_brier - incumbent_avg_brier, 4) if incumbent_compatible else None,
+        "per_head_auc_delta": {
+            t: round(metrics[t]["oos_auc"] - incumbent_metrics_same_oos[t]["oos_auc"], 4)
+            for t in targets
+        } if incumbent_metrics_same_oos else None,
+        "top_weight_changes": weight_deltas,
+    }
 
     if promote and avg_auc >= 0.58 and (
         not incumbent_compatible
         or (avg_auc > incumbent_avg_auc and avg_brier <= incumbent_avg_brier)
     ):
+        artifact["incumbent_metrics"] = incumbent_metrics_same_oos
+        artifact["deltas"] = metric_deltas
         CHAMPION_PATH.write_text(json.dumps(artifact, indent=2))
         promoted = True
         champion_status = "champion"
 
+    cadence_hours: float | None = None
     try:
         conn = await asyncpg.connect(db_url)
+        last_t = await conn.fetchval(
+            "SELECT max(trained_at) FROM shield_models WHERE model_version <> $1", version
+        )
+        if last_t is not None:
+            cadence_hours = round(
+                max(0.0, (datetime.now(timezone.utc) - last_t).total_seconds() / 3600.0), 2
+            )
         if promoted:
             await conn.execute("UPDATE shield_models SET status = 'retired' WHERE status = 'champion'")
         await conn.execute(
             """
-            INSERT INTO shield_models (model_version, status, train_samples, oos_samples, metrics, artifact_path)
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+            INSERT INTO shield_models (
+                model_version, status, train_samples, oos_samples, metrics,
+                incumbent_metrics, deltas, cadence_hours, artifact_path
+            )
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9)
             ON CONFLICT (model_version) DO NOTHING
             """,
             version,
@@ -477,6 +540,9 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
             len(train_df),
             len(oos_df),
             json.dumps(metrics),
+            json.dumps(incumbent_metrics_same_oos) if incumbent_metrics_same_oos else None,
+            json.dumps(metric_deltas),
+            cadence_hours,
             str(CHAMPION_PATH if promoted else challenger_path),
         )
         await conn.close()
@@ -492,6 +558,8 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
         "avg_oos_auc": round(avg_auc, 4),
         "avg_oos_brier": round(avg_brier, 4),
         "incumbent_same_oos_auc": round(incumbent_avg_auc, 4) if incumbent_compatible else None,
+        "cadence_hours": cadence_hours,
+        "deltas": metric_deltas,
         "metrics": metrics,
         "artifact_path": str(CHAMPION_PATH if promoted else challenger_path),
     }

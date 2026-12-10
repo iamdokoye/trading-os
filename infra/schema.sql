@@ -491,8 +491,15 @@ CREATE TABLE IF NOT EXISTS shield_models (
     train_samples INT NOT NULL,
     oos_samples INT NOT NULL,
     metrics JSONB NOT NULL,
+    incumbent_metrics JSONB,
+    deltas JSONB,
+    cadence_hours NUMERIC(8, 2),
     artifact_path TEXT NOT NULL
 );
+
+ALTER TABLE shield_models ADD COLUMN IF NOT EXISTS incumbent_metrics JSONB;
+ALTER TABLE shield_models ADD COLUMN IF NOT EXISTS deltas JSONB;
+ALTER TABLE shield_models ADD COLUMN IF NOT EXISTS cadence_hours NUMERIC(8, 2);
 
 -- 25. Point-in-Time Predictive Shield Scores (for self-learning audit & outcomes)
 CREATE TABLE IF NOT EXISTS shield_predictions (
@@ -517,3 +524,21 @@ CREATE TABLE IF NOT EXISTS exp001_wallet_cursors (
     avg_6h_return NUMERIC(10, 4),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 27. Counterfactual Gatekeeper Flag Audit Log (learns which flags predict rugs vs. false positives)
+CREATE TABLE IF NOT EXISTS gatekeeper_audits (
+    id BIGSERIAL PRIMARY KEY,
+    mint_address VARCHAR(44) NOT NULL,
+    pool_address VARCHAR(44),
+    source VARCHAR(32) NOT NULL DEFAULT 'manual_tg',
+    passed BOOLEAN NOT NULL,
+    price_usd_at_audit NUMERIC(24, 10),
+    liquidity_usd_at_audit NUMERIC(16, 2),
+    failure_flags TEXT[] NOT NULL DEFAULT '{}',
+    warning_flags TEXT[] NOT NULL DEFAULT '{}',
+    latency_ms INT,
+    audited_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gatekeeper_audits_mint ON gatekeeper_audits (mint_address, audited_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gatekeeper_audits_time ON gatekeeper_audits (audited_at DESC);

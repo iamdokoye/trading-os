@@ -27,6 +27,7 @@ x-common-env: &common-env
   PUBLICNODE_API_KEY: ${PUBLICNODE_API_KEY:-}
   PUBLICNODE_AUTH_HEADER: ${PUBLICNODE_AUTH_HEADER:-}
   GRPC_HOST: ${GRPC_HOST:-solana-yellowstone-grpc.publicnode.com:443}
+  YELLOWSTONE_API_KEY: ${YELLOWSTONE_API_KEY:-}
   GRPC_ADDRESSES: ${GRPC_ADDRESSES:-}
   MIN_LIQUIDITY_USD: ${MIN_LIQUIDITY_USD:-12000}
   MIN_POOL_AGE_MINUTES: ${MIN_POOL_AGE_MINUTES:-15}
@@ -69,6 +70,9 @@ x-gateway-env: &gateway-env
   JUPITER_MARK_MS: ${JUPITER_MARK_MS:-5000}
   WATCHER_GAP_SEC: ${WATCHER_GAP_SEC:-45}
   VET_SCAN_MS: ${VET_SCAN_MS:-60000}
+  JOURNAL_LLM_API_KEY: ${JOURNAL_LLM_API_KEY:-}
+  JOURNAL_LLM_URL: ${JOURNAL_LLM_URL:-}
+  JOURNAL_LLM_MODEL: ${JOURNAL_LLM_MODEL:-}
 
 services:
   postgres:
@@ -115,6 +119,10 @@ services:
         condition: service_healthy
     environment:
       <<: *common-env
+      GRPC_HOST: ${GRPC_HOST:-solana-yellowstone-grpc.publicnode.com:443}
+      YELLOWSTONE_INGEST_ENABLED: ${YELLOWSTONE_INGEST_ENABLED:-true}
+      YELLOWSTONE_FILTER_MODE: ${YELLOWSTONE_FILTER_MODE:-pools}
+      YELLOWSTONE_COMMITMENT: ${YELLOWSTONE_COMMITMENT:-confirmed}
       SNAPSHOT_INTERVAL_SECONDS: ${SNAPSHOT_INTERVAL_SECONDS:-15}
       TRACKING_DURATION_HOURS: ${TRACKING_DURATION_HOURS:-6}
       PUMPPORTAL_WS_URL: ${PUMPPORTAL_WS_URL:-wss://pumpportal.fun/api/data}
@@ -141,6 +149,8 @@ services:
         condition: service_healthy
     environment:
       <<: *gateway-env
+    volumes:
+      - shieldmodels:/app/packages/shield/models
     logging: *default-logging
 
   # Bot 3: Dual-Track Paper / Jito Execution Engine & 2s 5-Layer Smart Exit Watcher
@@ -157,6 +167,8 @@ services:
         condition: service_healthy
     environment:
       <<: *gateway-env
+    volumes:
+      - shieldmodels:/app/packages/shield/models
     logging: *default-logging
 
   # Bot 4: Aggressive Snipe Sleeve (Fast Migration Listener + Shield + Fail-Closed Honeypot)
@@ -173,6 +185,27 @@ services:
         condition: service_healthy
     environment:
       <<: *gateway-env
+    volumes:
+      - shieldmodels:/app/packages/shield/models
+    logging: *default-logging
+
+  # Predictive Shield Walk-Forward Retrainer (24h Champion/Challenger cadence)
+  shield-trainer:
+    build:
+      context: .
+      dockerfile: infra/recorder/Dockerfile
+    command: ["python", "-m", "packages.shield.scheduler"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *common-env
+      SHIELD_RETRAIN_INTERVAL_SECONDS: ${SHIELD_RETRAIN_INTERVAL_SECONDS:-86400}
+    volumes:
+      - shieldmodels:/app/packages/shield/models
     logging: *default-logging
 
   # Telegram Gateway Controller + Mini-App Dashboard (HTTPS routed by Coolify Traefik)
@@ -202,3 +235,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  shieldmodels:

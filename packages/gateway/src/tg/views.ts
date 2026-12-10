@@ -112,6 +112,7 @@ export function positionCard(
     kb.text("🛑 SL -15%", `sl:${p.id}:15`).text("🛑 SL -30%", `sl:${p.id}:30`).row();
   }
   kb.text("🔄 Refresh", `posr:${p.id}`)
+    .text("📊 Chart", `posc:${p.id}`)
     .text("⬅️ List", "posl")
     .text("📈 Token", `open:${p.mintAddress}`);
   return { text: lines.join("\n"), kb };

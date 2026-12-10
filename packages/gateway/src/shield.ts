@@ -7,6 +7,7 @@ import type { ResolvedToken } from "./parser.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CHAMPION_MODEL_PATH = path.resolve(__dirname, "../../shield/models/champion.json");
+const SEED_CHAMPION_MODEL_PATH = path.resolve(__dirname, "../../shield/models-seed/champion.json");
 
 export interface ShieldHead {
   mean: number[];
@@ -56,20 +57,23 @@ export interface ShieldScoreResult {
   reasons: string[];
 }
 
-let cachedArtifact: { mtimeMs: number; artifact: ShieldArtifact } | null = null;
+let cachedArtifact: { path: string; mtimeMs: number; artifact: ShieldArtifact } | null = null;
 
 function loadChampionArtifact(): ShieldArtifact | null {
-  try {
-    const st = fs.statSync(CHAMPION_MODEL_PATH);
-    if (cachedArtifact && cachedArtifact.mtimeMs === st.mtimeMs) {
-      return cachedArtifact.artifact;
+  for (const modelPath of [CHAMPION_MODEL_PATH, SEED_CHAMPION_MODEL_PATH]) {
+    try {
+      const st = fs.statSync(modelPath);
+      if (cachedArtifact && cachedArtifact.mtimeMs === st.mtimeMs && cachedArtifact.path === modelPath) {
+        return cachedArtifact.artifact;
+      }
+      const parsed = JSON.parse(fs.readFileSync(modelPath, "utf8")) as ShieldArtifact;
+      cachedArtifact = { path: modelPath, mtimeMs: st.mtimeMs, artifact: parsed };
+      return parsed;
+    } catch {
+      // Try fallback path
     }
-    const parsed = JSON.parse(fs.readFileSync(CHAMPION_MODEL_PATH, "utf8")) as ShieldArtifact;
-    cachedArtifact = { mtimeMs: st.mtimeMs, artifact: parsed };
-    return parsed;
-  } catch {
-    return null;
   }
+  return null;
 }
 
 function sigmoid(z: number): number {
@@ -151,12 +155,18 @@ export function buildShieldFeaturesFromToken(
   };
 }
 
+export interface ShieldThresholds {
+  maxRugProb: number;
+  emergencyDumpProb: number;
+  minWinner2xProb?: number;
+}
+
 /**
  * Evaluates rug, 5m dump, and 2x winner probabilities from champion.json (or safe fallback).
  */
 export function scoreWithShield(
   features: ShieldFeatures,
-  thresholds = { maxRugProb: 0.85, emergencyDumpProb: 0.88 }
+  thresholds: ShieldThresholds = { maxRugProb: 0.85, emergencyDumpProb: 0.88 }
 ): ShieldScoreResult {
   const artifact = loadChampionArtifact();
   let modelVersion = "heuristic-fallback-v1";
@@ -182,13 +192,18 @@ export function scoreWithShield(
   if (features.copycat_ticker_count >= 3) reasons.push(`copycat_flood(${features.copycat_ticker_count})`);
   if (pRug >= thresholds.maxRugProb) reasons.push(`high_rug_prob(${(pRug * 100).toFixed(1)}%)`);
   if (pDump5m >= thresholds.emergencyDumpProb) reasons.push(`imminent_dump_prob(${(pDump5m * 100).toFixed(1)}%)`);
+  const lowUpside =
+    thresholds.minWinner2xProb !== undefined && pWinner2x < thresholds.minWinner2xProb;
+  if (lowUpside) {
+    reasons.push(`low_upside_prob(${(pWinner2x * 100).toFixed(1)}%<${(thresholds.minWinner2xProb! * 100).toFixed(0)}%)`);
+  }
 
   return {
     modelVersion,
     pRug,
     pDump5m,
     pWinner2x,
-    blockEntry: pRug >= thresholds.maxRugProb || features.has_unicode_spoof === 1,
+    blockEntry: pRug >= thresholds.maxRugProb || features.has_unicode_spoof === 1 || lowUpside,
     emergencyExit: pDump5m >= thresholds.emergencyDumpProb || pRug >= 0.92,
     reasons,
   };

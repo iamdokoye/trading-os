@@ -67,7 +67,88 @@ export class RiskEngineStore {
   }
 
   /**
-   * Computes current equity from working capital + net realized PnL for this mode,
+   * Checks mark-to-market portfolio drawdown during idle/open-position ticks (not only on new entries),
+   * tripping the 24h halt or emergency kill switch immediately if open losses breach limits.
+   */
+  async checkMarkToMarketBreach(params: {
+    mode: TradingMode;
+    totalRealizedPnlSol: number;
+    unrealizedPnlSol: number;
+    dailyRealizedPnlSol: number;
+  }): Promise<{
+    triggerDailyHalt: boolean;
+    triggerKillSwitch: boolean;
+    reason: string | null;
+    currentEquitySol: number;
+  }> {
+    const state = await this.ensureState(params.mode);
+    const currentEquitySol = Math.max(
+      0.01,
+      state.workingCapitalSol + params.totalRealizedPnlSol + params.unrealizedPnlSol - state.totalSweptSol
+    );
+    const today = utcDateStr();
+    if (state.dayStartDate !== today) {
+      state.dayStartDate = today;
+      state.dayStartEquitySol = currentEquitySol;
+      await this.pool.query(
+        `UPDATE risk_state SET day_start_equity_sol = $2, day_start_date = $3::date, updated_at = NOW() WHERE mode = $1`,
+        [params.mode, currentEquitySol, today]
+      );
+    }
+    if (currentEquitySol > state.peakEquitySol) {
+      state.peakEquitySol = currentEquitySol;
+      await this.pool.query(
+        `UPDATE risk_state SET peak_equity_sol = $2, updated_at = NOW() WHERE mode = $1`,
+        [params.mode, currentEquitySol]
+      );
+    }
+
+    const decision = evaluateEntryRisk(
+      {
+        mint: "__mtm__",
+        strategy: "exp-002",
+        requestedSol: 0.01,
+        currentEquitySol,
+        dailyRealizedPnlSol: params.dailyRealizedPnlSol + params.unrealizedPnlSol,
+        openConservativeMints: [],
+        openSnipeMints: [],
+        state,
+      },
+      this.policy
+    );
+
+    if (decision.triggerKillSwitch && !state.killSwitchActive) {
+      await this.pool.query(
+        `UPDATE risk_state SET kill_switch_active = TRUE, kill_switch_reason = $2, updated_at = NOW() WHERE mode = $1`,
+        [params.mode, decision.reason]
+      );
+      await this.logEvent(params.mode, "KILL_SWITCH_TRIGGERED", null, {
+        source: "mark_to_market",
+        reason: decision.reason,
+        currentEquitySol,
+        peakEquitySol: state.peakEquitySol,
+      });
+      return { triggerDailyHalt: false, triggerKillSwitch: true, reason: decision.reason, currentEquitySol };
+    }
+    if (decision.triggerDailyHalt && (!state.haltedUntil || state.haltedUntil.getTime() <= Date.now())) {
+      const haltedUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await this.pool.query(
+        `UPDATE risk_state SET halted_until = $2, updated_at = NOW() WHERE mode = $1`,
+        [params.mode, haltedUntil]
+      );
+      await this.logEvent(params.mode, "DAILY_HALT_TRIGGERED", null, {
+        source: "mark_to_market",
+        reason: decision.reason,
+        haltedUntil: haltedUntil.toISOString(),
+      });
+      return { triggerDailyHalt: true, triggerKillSwitch: false, reason: decision.reason, currentEquitySol };
+    }
+
+    return { triggerDailyHalt: false, triggerKillSwitch: false, reason: null, currentEquitySol };
+  }
+
+  /**
+   * Computes current equity from working capital + net realized + unrealized PnL for this mode,
    * updates peak / day-start equity watermarks, and evaluates entry risk atomically.
    */
   async evaluateAndPersistEntry(params: {
@@ -78,14 +159,16 @@ export class RiskEngineStore {
     requestedSlippageBps?: number;
     openPositions: Array<{ mintAddress: string; strategy: string }>;
     totalRealizedPnlSol: number;
+    unrealizedPnlSol?: number;
     dailyRealizedPnlSol: number;
   }): Promise<EntryRiskDecision & { state: RiskSnapshotState; currentEquitySol: number }> {
     const state = await this.ensureState(params.mode);
     const now = new Date();
     const today = utcDateStr(now);
+    const unrealized = params.unrealizedPnlSol ?? 0;
     const currentEquitySol = Math.max(
       0.01,
-      state.workingCapitalSol + params.totalRealizedPnlSol - state.totalSweptSol
+      state.workingCapitalSol + params.totalRealizedPnlSol + unrealized - state.totalSweptSol
     );
 
     // Roll day-start equity at UTC midnight
@@ -125,7 +208,7 @@ export class RiskEngineStore {
         requestedSol: params.requestedSol,
         requestedSlippageBps: params.requestedSlippageBps,
         currentEquitySol,
-        dailyRealizedPnlSol: params.dailyRealizedPnlSol,
+        dailyRealizedPnlSol: params.dailyRealizedPnlSol + unrealized,
         openConservativeMints,
         openSnipeMints,
         state,

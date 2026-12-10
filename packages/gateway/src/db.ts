@@ -625,6 +625,35 @@ export async function getPnlBreakdown(mode: "paper" | "live"): Promise<PnlBreakd
   };
 }
 
+/**
+ * Risk-engine PnL breakdown scoped to the active cohort and excluding scientific control-arm
+ * positions (`exp-002-protocol-6h`), so historical pre-fix rows or unstopped control holds
+ * never falsely trip Risk Engine drawdown halts.
+ */
+export async function getRiskPnlBreakdown(
+  mode: "paper" | "live",
+  cohort: string = config.cohort
+): Promise<{ allPnlSol: number; dailyPnlSol: number }> {
+  const res = await dbPool.query<{ p_all: number; p_day: number }>(
+    `
+    SELECT
+      COALESCE(SUM(realized_sol - entry_sol), 0)::float AS p_all,
+      COALESCE(SUM(realized_sol - entry_sol) FILTER (WHERE closed_at >= NOW() - INTERVAL '24 hours'), 0)::float AS p_day
+    FROM positions
+    WHERE status = 'closed'
+      AND mode = $1
+      AND cohort = $2
+      AND strategy <> 'exp-002-protocol-6h'
+    `,
+    [mode, cohort]
+  );
+  const r = res.rows[0] ?? { p_all: 0, p_day: 0 };
+  return {
+    allPnlSol: Number(r.p_all || 0),
+    dailyPnlSol: Number(r.p_day || 0),
+  };
+}
+
 export interface ClosedTrade {
   id: number;
   symbol: string;
@@ -1280,6 +1309,131 @@ export async function updateWatchedWalletCursor(
     `,
     [chatId, walletAddress, lastSignature]
   );
+}
+
+export async function getRecentSymbolCollisionCount(
+  symbol: string,
+  excludeMint: string
+): Promise<number> {
+  const sym = (symbol || "").trim();
+  if (!sym) return 0;
+  try {
+    const res = await dbPool.query<{ cnt: number }>(
+      `
+      SELECT count(*)::int AS cnt
+      FROM tracked_tokens
+      WHERE UPPER(symbol) = UPPER($1)
+        AND mint_address <> $2
+        AND migrated_at >= NOW() - INTERVAL '24 hours'
+      `,
+      [sym, excludeMint]
+    );
+    return Number(res.rows[0]?.cnt || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export async function getTokenChartPoints(
+  mintAddress: string,
+  limit = 120
+): Promise<Array<{ tsMs: number; priceUsd: number; liquidityUsd: number }>> {
+  const res = await dbPool.query<{ snapshot_at: Date; price_usd: number; liquidity_usd: number }>(
+    `
+    SELECT snapshot_at, price_usd::float, liquidity_usd::float
+    FROM (
+      SELECT snapshot_at, price_usd, liquidity_usd
+      FROM token_snapshots
+      WHERE mint_address = $1 AND price_usd > 0
+      ORDER BY snapshot_at DESC
+      LIMIT $2
+    ) s
+    ORDER BY snapshot_at ASC
+    `,
+    [mintAddress, Math.max(10, Math.min(360, limit))]
+  );
+  return res.rows.map((r) => ({
+    tsMs: new Date(r.snapshot_at).getTime(),
+    priceUsd: Number(r.price_usd),
+    liquidityUsd: Number(r.liquidity_usd),
+  }));
+}
+
+export async function recordGatekeeperAudit(params: {
+  mintAddress: string;
+  poolAddress?: string | null;
+  source: string;
+  passed: boolean;
+  priceUsd?: number | null;
+  liquidityUsd?: number | null;
+  failureFlags: string[];
+  warningFlags: string[];
+  latencyMs?: number | null;
+}): Promise<void> {
+  try {
+    await dbPool.query(
+      `
+      INSERT INTO gatekeeper_audits (
+        mint_address, pool_address, source, passed,
+        price_usd_at_audit, liquidity_usd_at_audit,
+        failure_flags, warning_flags, latency_ms
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8::text[], $9)
+      `,
+      [
+        params.mintAddress,
+        params.poolAddress ?? null,
+        params.source,
+        params.passed,
+        params.priceUsd ?? null,
+        params.liquidityUsd ?? null,
+        params.failureFlags,
+        params.warningFlags,
+        params.latencyMs ?? null,
+      ]
+    );
+  } catch {
+    // Non-fatal if migration hasn't been applied yet
+  }
+}
+
+export async function getClosedTradesSince(
+  mode: "paper" | "live",
+  days = 7,
+  limit = 100
+): Promise<ClosedTrade[]> {
+  const res = await dbPool.query(
+    `
+    SELECT id, symbol, mint_address, strategy, entry_sol::float, realized_sol::float,
+           exit_reason, opened_at, closed_at
+    FROM positions
+    WHERE status = 'closed'
+      AND mode = $1
+      AND closed_at IS NOT NULL
+      AND closed_at >= NOW() - ($2::int * INTERVAL '1 day')
+    ORDER BY closed_at DESC
+    LIMIT $3
+    `,
+    [mode, Math.max(1, Math.min(90, days)), Math.max(1, Math.min(500, limit))]
+  );
+  return res.rows.map((r) => {
+    const entry = Number(r.entry_sol);
+    const realized = Number(r.realized_sol);
+    const pnl = realized - entry;
+    return {
+      id: Number(r.id),
+      symbol: (r.symbol as string) || String(r.mint_address).slice(0, 6),
+      mintAddress: String(r.mint_address),
+      strategy: String(r.strategy),
+      entrySol: entry,
+      realizedSol: realized,
+      pnlSol: pnl,
+      pnlPct: entry > 0 ? (pnl / entry) * 100 : 0,
+      exitReason: (r.exit_reason as string | null) ?? null,
+      openedAt: new Date(String(r.opened_at)),
+      closedAt: new Date(String(r.closed_at)),
+    };
+  });
 }
 
 export async function closeConnections(): Promise<void> {

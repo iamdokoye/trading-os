@@ -16,9 +16,9 @@
  */
 import { Redis } from "ioredis";
 import { config } from "./config.js";
-import { closeConnections, dbPool } from "./db.js";
+import { closeConnections, dbPool, getRecentSymbolCollisionCount, recordGatekeeperAudit, redis } from "./db.js";
 import { resolveToken, type ResolvedToken } from "./parser.js";
-import { auditToken } from "./gatekeeper.js";
+import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
 import { buildShieldFeaturesFromToken, scoreWithShield } from "./shield.js";
 import { vetAndEnqueueSignal } from "./strategy_common.js";
 
@@ -56,7 +56,8 @@ export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
   }
 
   const score = Math.min(100, Math.round(45 + Math.min(25, buys5m * 0.5) + Math.min(30, (ratio - 1) * 15)));
-  const dynamicJitoTipSol = Number(Math.min(0.008, Math.max(config.jitoTipSol, 0.002 + (score / 100) * 0.003)).toFixed(4));
+  // Keep priority tip proportional to micro snipe size (~0.0005–0.0012 SOL) so fee drag stays <= 2%
+  const dynamicJitoTipSol = Number(Math.min(0.0012, Math.max(0.0005, 0.0005 + (score / 100) * 0.0007)).toFixed(4));
 
   return {
     eligible: true,
@@ -81,15 +82,28 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     return;
   }
 
-  // Run rapid Gatekeeper (strict fail-closed honeypot check) + Shield preview to scale Jito tip by predicted 2x potential
-  const audit = await auditToken(resolved, { requireHoneypotVerified: true });
+  // Run rapid Gatekeeper once (strict fail-closed honeypot + bundle check) and pass to vetAndEnqueueSignal
+  const audit = await auditToken(resolved, { requireHoneypotVerified: true, requireBundleCheck: true });
+  const gkFlags = extractGatekeeperFlags(audit);
+  void recordGatekeeperAudit({
+    mintAddress: resolved.mint,
+    poolAddress: resolved.poolAddress,
+    source: "snipe_migration",
+    passed: audit.passed,
+    priceUsd: resolved.priceUsd,
+    liquidityUsd: resolved.liquidityUsd,
+    failureFlags: gkFlags.failureFlags,
+    warningFlags: gkFlags.warningFlags,
+    latencyMs: audit.latencyMs,
+  });
   const nonAgeFailures = audit.failures.filter((f) => !f.includes("block-0 PVP zone"));
   if (nonAgeFailures.length > 0) {
     console.log(`[bot-4:snipe] Rejected ${resolved.symbol}: ${nonAgeFailures.join("; ")}`);
     return;
   }
 
-  const shield = scoreWithShield(buildShieldFeaturesFromToken(resolved, audit, 0), {
+  const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
+  const shield = scoreWithShield(buildShieldFeaturesFromToken(resolved, audit, copycatCount), {
     maxRugProb: 0.78,
     emergencyDumpProb: 0.88,
   });
@@ -98,13 +112,17 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     return;
   }
 
-  const boostedTip = Number(
-    Math.min(0.01, vel.dynamicJitoTipSol + (shield.pWinner2x >= 0.4 ? 0.002 : 0)).toFixed(4)
-  );
   const snipeSizeSol = Math.min(config.defaultAutoTradeSol, 0.08);
+  // Cap Jito tip <= 2% of trade size so micro-snipes aren't eaten by round-trip priority fee drag
+  const maxProportionalTip = Number((snipeSizeSol * 0.02).toFixed(4));
+  const boostedTip = Number(
+    Math.min(maxProportionalTip, vel.dynamicJitoTipSol + (shield.pWinner2x >= 0.4 ? 0.0004 : 0)).toFixed(4)
+  );
 
   const res = await vetAndEnqueueSignal({
     mint: resolved.mint,
+    resolved,
+    audit,
     strategy: "snipe_migration",
     solAmount: snipeSizeSol,
     jitoTipSol: boostedTip,
@@ -123,6 +141,7 @@ async function processSnipeCandidate(mint: string): Promise<void> {
 
 async function pollFreshMigrations(stopSignal: { stopped: boolean }): Promise<void> {
   while (!stopSignal.stopped) {
+    void redis.set("hb:bot4:snipe", new Date().toISOString(), "EX", 120).catch(() => {});
     try {
       const res = await dbPool.query<{ mint_address: string }>(`
         SELECT mint_address

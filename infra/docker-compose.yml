@@ -72,6 +72,10 @@ services:
       - ../.env
     environment:
       <<: *common-env
+      GRPC_HOST: ${GRPC_HOST:-solana-yellowstone-grpc.publicnode.com:443}
+      YELLOWSTONE_INGEST_ENABLED: ${YELLOWSTONE_INGEST_ENABLED:-true}
+      YELLOWSTONE_FILTER_MODE: ${YELLOWSTONE_FILTER_MODE:-pools}
+      YELLOWSTONE_COMMITMENT: ${YELLOWSTONE_COMMITMENT:-confirmed}
       SNAPSHOT_INTERVAL_SECONDS: ${SNAPSHOT_INTERVAL_SECONDS:-15}
       TRACKING_DURATION_HOURS: ${TRACKING_DURATION_HOURS:-6}
       GT_BASE_URL: ${GT_BASE_URL:-https://api.geckoterminal.com/api/v2}
@@ -103,6 +107,8 @@ services:
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       DEFAULT_AUTO_TRADE_SOL: ${DEFAULT_AUTO_TRADE_SOL:-0.1}
       VET_SCAN_MS: ${VET_SCAN_MS:-60000}
+    volumes:
+      - ../packages/shield/models:/app/packages/shield/models:ro
     logging: *default-logging
 
   # Bot 3: Dual-Track Paper / Jito Execution Engine & 2s 5-Layer Smart Exit Watcher
@@ -132,6 +138,8 @@ services:
       MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-3}
       MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-250}
       JITO_TIP_SOL: ${JITO_TIP_SOL:-0.001}
+    volumes:
+      - ../packages/shield/models:/app/packages/shield/models:ro
     logging: *default-logging
 
   # Bot 4: Aggressive Snipe Sleeve
@@ -156,6 +164,29 @@ services:
       MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-3}
       MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-250}
       JITO_TIP_SOL: ${JITO_TIP_SOL:-0.001}
+    volumes:
+      - ../packages/shield/models:/app/packages/shield/models:ro
+    logging: *default-logging
+
+  # Predictive Shield 24h Champion/Challenger Trainer
+  shield-trainer:
+    build:
+      context: ..
+      dockerfile: infra/recorder/Dockerfile
+    command: ["python", "-m", "packages.shield.scheduler"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      <<: *common-env
+      SHIELD_RETRAIN_INTERVAL_SECONDS: ${SHIELD_RETRAIN_INTERVAL_SECONDS:-86400}
+    volumes:
+      - ../packages/shield/models:/app/packages/shield/models
     logging: *default-logging
 
   # Telegram Gateway Controller + Mini-App Dashboard

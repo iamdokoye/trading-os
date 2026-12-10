@@ -6,6 +6,7 @@ from packages.shield.scorer import PredictiveShield
 from packages.shield.trainer import (
     FEATURE_NAMES,
     compute_roc_auc,
+    compute_weight_deltas,
     extract_metadata_features,
     fit_l2_logistic,
     predict_logistic,
@@ -52,3 +53,12 @@ def test_predictive_shield_scores_loaded_or_fallback(tmp_path):
     assert 0.0 <= res["p_rug"] <= 1.0
     assert 0.0 <= res["p_dump_5m"] <= 1.0
     assert 0.0 <= res["p_winner_2x"] <= 1.0
+
+
+def test_compute_weight_deltas_ranks_largest_changes():
+    old_heads = {"is_rug": {"weights": [0.1, -0.5] + [0.0] * (len(FEATURE_NAMES) - 2)}}
+    new_heads = {"is_rug": {"weights": [0.9, -0.4] + [0.0] * (len(FEATURE_NAMES) - 2)}}
+    deltas = compute_weight_deltas(old_heads, new_heads, top_k=2)
+    assert deltas["is_rug"][0]["feature"] == FEATURE_NAMES[0]
+    assert deltas["is_rug"][0]["delta"] == 0.8
+    assert deltas["is_rug"][1]["feature"] == FEATURE_NAMES[1]

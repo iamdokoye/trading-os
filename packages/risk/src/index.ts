@@ -1,5 +1,6 @@
 export {
   classifySleeve,
+  computeUnrealizedPnlSol,
   DEFAULT_RISK_POLICY,
   evaluateEntryRisk,
   type EntryRiskDecision,

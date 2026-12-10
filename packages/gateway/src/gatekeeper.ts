@@ -292,6 +292,54 @@ async function fetchRugCheck(mint: string): Promise<RugCheckSummary> {
 export interface AuditOptions {
   /** When true (e.g. snipes), an unverified round-trip honeypot check fails closed instead of warning. */
   requireHoneypotVerified?: boolean;
+  /** When true (e.g. snipes), a detected slot-0 sniper bundle fails Gatekeeper instead of warning. */
+  requireBundleCheck?: boolean;
+}
+
+export interface BundleRiskResult {
+  checked: boolean;
+  highRisk: boolean;
+  slot0Count: number;
+  twoSlotCount: number;
+  reason: string;
+}
+
+/**
+ * Pure slot-clustering heuristic for launch-block sniper bundle detection.
+ */
+export function analyzeSlotClustering(slots: number[], reachedGenesis: boolean): BundleRiskResult {
+  if (!reachedGenesis || slots.length === 0) {
+    return {
+      checked: false,
+      highRisk: false,
+      slot0Count: 0,
+      twoSlotCount: 0,
+      reason: "History truncated before genesis slot",
+    };
+  }
+  const minSlot = Math.min(...slots);
+  const slot0Count = slots.filter((s) => s === minSlot).length;
+  const twoSlotCount = slots.filter((s) => s <= minSlot + 1).length;
+  const highRisk = slot0Count >= 4 || twoSlotCount >= 6;
+  return {
+    checked: true,
+    highRisk,
+    slot0Count,
+    twoSlotCount,
+    reason: highRisk
+      ? `Slot-0 sniper bundle detected (${slot0Count} txs in genesis slot, ${twoSlotCount} in first 2 slots)`
+      : `Clean launch slot distribution (${slot0Count} txs in genesis slot)`,
+  };
+}
+
+async function checkLaunchBundleRisk(mintPubkey: PublicKey): Promise<BundleRiskResult> {
+  try {
+    const sigs = await solanaConnection.getSignaturesForAddress(mintPubkey, { limit: 25 });
+    const okSlots = sigs.filter((s) => s.err === null).map((s) => s.slot);
+    return analyzeSlotClustering(okSlots, sigs.length < 25);
+  } catch {
+    return { checked: false, highRisk: false, slot0Count: 0, twoSlotCount: 0, reason: "Bundle RPC unavailable" };
+  }
 }
 
 /**
@@ -304,8 +352,13 @@ export async function auditToken(
   const t0 = Date.now();
   const mintPubkey = new PublicKey(token.mint);
 
-  // Run all on-chain RPC, RugCheck, and round-trip honeypot queries concurrently with strict timeouts
-  const [mintCheck, top10ExclVaultPct, rugCheck, honeypotCheck] = await Promise.all([
+  const poolAgeMinutes = token.pairCreatedAt
+    ? Number(((Date.now() - token.pairCreatedAt.getTime()) / 60000).toFixed(1))
+    : null;
+  const shouldCheckBundle = Boolean(options.requireBundleCheck) || poolAgeMinutes === null || poolAgeMinutes <= 120;
+
+  // Run all on-chain RPC, RugCheck, bundle forensics, and round-trip honeypot queries concurrently
+  const [mintCheck, top10ExclVaultPct, rugCheck, honeypotCheck, bundleRisk] = await Promise.all([
     withTimeout(checkOnChainMint(mintPubkey), 3000, {
       mintAuthorityRevoked: null,
       freezeAuthorityRevoked: null,
@@ -332,11 +385,22 @@ export async function auditToken(
           roundTripLossPct: null,
           reason: "Round-trip simulation timed out.",
         }),
+    shouldCheckBundle
+      ? withTimeout(checkLaunchBundleRisk(mintPubkey), 2500, {
+          checked: false,
+          highRisk: false,
+          slot0Count: 0,
+          twoSlotCount: 0,
+          reason: "Bundle check timed out",
+        })
+      : Promise.resolve<BundleRiskResult>({
+          checked: false,
+          highRisk: false,
+          slot0Count: 0,
+          twoSlotCount: 0,
+          reason: "Skipped on mature pool",
+        }),
   ]);
-
-  const poolAgeMinutes = token.pairCreatedAt
-    ? Number(((Date.now() - token.pairCreatedAt.getTime()) / 60000).toFixed(1))
-    : null;
 
   const failures: string[] = [];
   const warnings: string[] = [];
@@ -371,6 +435,15 @@ export async function auditToken(
       failures.push(`Honeypot check unverified (strict fail-closed): ${honeypotCheck.reason}`);
     } else {
       warnings.push(honeypotCheck.reason);
+    }
+  }
+
+  // 3b. Slot-0 sniper bundle check
+  if (bundleRisk.highRisk) {
+    if (options.requireBundleCheck) {
+      failures.push(bundleRisk.reason);
+    } else {
+      warnings.push(bundleRisk.reason);
     }
   }
 
@@ -421,4 +494,38 @@ export async function auditToken(
     failures,
     warnings,
   };
+}
+
+function classifyFlagText(text: string): string {
+  const s = text.toLowerCase();
+  if (s.includes("bonding curve")) return "bonding_curve";
+  if (s.includes("mint authority is not revoked")) return "mint_not_revoked";
+  if (s.includes("verify mint authority")) return "mint_unverified";
+  if (s.includes("freeze authority is not revoked")) return "freeze_not_revoked";
+  if (s.includes("verify freeze authority")) return "freeze_unverified";
+  if (s.includes("token-2022")) return "token2022_dangerous_ext";
+  if (s.includes("honeypot check unverified")) return "honeypot_unverified";
+  if (s.includes("honeypot") || s.includes("cannot sell")) return "honeypot";
+  if (s.includes("tax") || s.includes("round-trip")) return "high_tax";
+  if (s.includes("bundle") || s.includes("slot")) return "slot0_bundle";
+  if (s.includes("liquidity")) return "low_liquidity";
+  if (s.includes("block-0 pvp")) return "pool_too_young";
+  if (s.includes("creation time unknown")) return "pool_age_unknown";
+  if (s.includes("top-10")) return "top10_concentration";
+  if (s.includes("rugcheck danger")) return "rugcheck_danger";
+  if (s.includes("rugcheck not indexed")) return "rugcheck_unindexed";
+  return "other";
+}
+
+/**
+ * Normalizes human-readable Gatekeeper failure & warning strings into stable flag keys
+ * for counterfactual rug-precision tracking (`gatekeeper_audits`).
+ */
+export function extractGatekeeperFlags(report: GatekeeperReport): {
+  failureFlags: string[];
+  warningFlags: string[];
+} {
+  const failureFlags = Array.from(new Set(report.failures.map(classifyFlagText)));
+  const warningFlags = Array.from(new Set(report.warnings.map(classifyFlagText)));
+  return { failureFlags, warningFlags };
 }

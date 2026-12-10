@@ -1,14 +1,17 @@
-import { Bot, GrammyError, InlineKeyboard, type Context } from "grammy";
+import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
+import { computeUnrealizedPnlSol, RiskEngineStore } from "@trading-os/risk";
 import { Redis } from "ioredis";
 import { config } from "./config.js";
 import { extractCandidate, isValidSolanaPublicKey, resolveToken, type ResolvedToken } from "./parser.js";
-import { auditToken } from "./gatekeeper.js";
+import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
 import {
   cancelLimitOrder,
   closeConnections,
   createLimitOrder,
+  dbPool,
   getBotSettings,
   getClosedTrades,
+  getClosedTradesSince,
   getHotTokens,
   getOpenLimitOrders,
   getOpenPositions,
@@ -16,13 +19,16 @@ import {
   getPositionById,
   getRecentMigrations,
   getSystemStatus,
+  getTokenChartPoints,
   getTokenHistoryFromDb,
   getWatchedWallets,
   getWatchlist,
   hasPositionForMint,
   pushToExecQueue,
   pushToPriorityQueue,
+  recordGatekeeperAudit,
   recordManualSocialEvent,
+  redis,
   removeWatchedWallet,
   removeWatchlistItem,
   trackTokenInRecorder,
@@ -33,11 +39,13 @@ import {
   type DbTokenHistory,
   type DiscoveryRow,
 } from "./db.js";
-import type { OpenPositionState } from "./exit_analyzer.js";
+import { evaluateExitDecision, type OpenPositionState } from "./exit_analyzer.js";
 import { getJupiterBuyQuote } from "./jito.js";
+import { generateTradeJournalHtml } from "./journal.js";
 import { startDashboard } from "./dashboard.js";
 import { getConfiguredWalletAddress } from "./wallet.js";
 import { buildTokenKeyboard, formatTokenCard } from "./tg/card.js";
+import { renderPriceChartPng, type ChartPoint } from "./tg/chart.js";
 import { esc, findHtmlError, fmtPct, fmtPrice, htmlToPlain, shortAddr, stripMarkdown } from "./tg/format.js";
 import { getSolUsd, getWalletCached, invalidateWalletCache, lookupTokens } from "./tg/market.js";
 import { computePositionPnl, sellInitialMessage, sellInitialPct } from "./tg/pnl.js";
@@ -246,9 +254,72 @@ async function buildCard(
 
 async function auditToSession(token: ResolvedToken): Promise<TokenSession> {
   const report = await auditToken(token);
+  const flags = extractGatekeeperFlags(report);
+  void recordGatekeeperAudit({
+    mintAddress: token.mint,
+    poolAddress: token.poolAddress,
+    source: "manual_tg",
+    passed: report.passed,
+    priceUsd: token.priceUsd,
+    liquidityUsd: token.liquidityUsd,
+    failureFlags: flags.failureFlags,
+    warningFlags: flags.warningFlags,
+    latencyMs: report.latencyMs,
+  });
   const session = { token, report };
   await saveTokenSession(session);
   return session;
+}
+
+async function sendTokenChart(
+  ctx: Context,
+  mint: string,
+  symbolHint?: string,
+  livePriceUsd?: number,
+  pos?: OpenPositionState
+): Promise<void> {
+  const pts = await getTokenChartPoints(mint, 120).catch(() => []);
+  const points: ChartPoint[] = [...pts];
+  if (livePriceUsd && livePriceUsd > 0) {
+    points.push({ tsMs: Date.now(), priceUsd: livePriceUsd });
+  }
+  if (points.length === 0) {
+    await ctx.reply("📉 No recorded price snapshots available yet for this token.");
+    return;
+  }
+
+  let stopPriceUsd: number | null = null;
+  if (pos) {
+    const decision = evaluateExitDecision(pos, {
+      priceUsd: livePriceUsd && livePriceUsd > 0 ? livePriceUsd : pos.lastPriceUsd,
+      liquidityUsd: pos.lastLiquidityUsd,
+      volume5mUsd: 0,
+      buys5m: 0,
+      sells5m: 0,
+      priceChange5mPct: 0,
+      observedAt: new Date(),
+    });
+    stopPriceUsd = decision.activeStopPriceUsd > 0 ? decision.activeStopPriceUsd : null;
+  }
+
+  const png = renderPriceChartPng(points, {
+    entryPriceUsd: pos?.entryPriceUsd ?? null,
+    peakPriceUsd: pos?.peakPriceUsd ?? null,
+    stopPriceUsd,
+  });
+
+  const lastPrice = points[points.length - 1].priceUsd;
+  const label = esc(symbolHint || pos?.symbol || shortAddr(mint, 6, 4));
+  const legend: string[] = [`📊 <b>${label}</b> · Now ${fmtPrice(lastPrice)} (${points.length} pts)`];
+  if (pos) {
+    legend.push(
+      `🔵 Entry ${fmtPrice(pos.entryPriceUsd)} · 🟠 Peak ${fmtPrice(pos.peakPriceUsd)}${stopPriceUsd ? ` · 🔴 Stop ${fmtPrice(stopPriceUsd)}` : ""}`
+    );
+  }
+  await ctx.replyWithPhoto(new InputFile(png, `${label.replace(/[^a-z0-9_-]/gi, "_")}_chart.png`), {
+    caption: legend.join("\n"),
+    ...HTML,
+  });
 }
 
 /** Returns a session whose Gatekeeper audit is recent enough to trade on, re-auditing if needed. */
@@ -717,7 +788,7 @@ bot.command("help", async (ctx) => {
       "/positions — dashboard; tap a position to sell, sell-initial, TP/SL",
       "/limit — <code>buy &lt;CA&gt; &lt;-20%|price&gt; [SOL]</code> · <code>tp|sl &lt;posId&gt; &lt;±%|price&gt; [sell%]</code>",
       "/orders — open limit orders",
-      "/quote <code>&lt;CA&gt; [SOL]</code> · /vet <code>&lt;CA&gt;</code>",
+      "/quote <code>&lt;CA&gt; [SOL]</code> · /vet <code>&lt;CA&gt;</code> · /chart <code>&lt;CA|posId&gt;</code>",
       "",
       "<b>Discover</b>",
       "/trending — hot Gatekeeper-qualified tokens (recorder data)",
@@ -725,7 +796,7 @@ bot.command("help", async (ctx) => {
       "/watch · /watchlist · /copy — alerts and wallet tracking",
       "",
       "<b>Account</b>",
-      "/wallet · /pnl · /history · /settings · /status · /dash",
+      "/wallet · /pnl · /history · /journal <code>[days]</code> · /settings · /status · /dash",
       "/panic — liquidate all non-control positions",
     ].join("\n"),
     HTML
@@ -748,6 +819,39 @@ bot.command("positions", (ctx) => showPositions(ctx, "send"));
 bot.command("wallet", (ctx) => showWallet(ctx, "send", true));
 bot.command("pnl", (ctx) => showPnl(ctx));
 bot.command("history", (ctx) => showHistory(ctx));
+bot.command("journal", async (ctx) => {
+  const rawDays = Number((ctx.match || "").trim());
+  const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(90, Math.round(rawDays)) : 7;
+  const trades = await getClosedTradesSince(config.executionMode, days, 150);
+  const html = await generateTradeJournalHtml(trades, config.executionMode, days);
+  const out = prepare(html);
+  await ctx.reply(out.text, out.extra);
+});
+bot.command("chart", async (ctx) => {
+  const raw = (ctx.match || "").trim();
+  if (!raw) {
+    await ctx.reply("Usage: <code>/chart &lt;CA or positionId&gt;</code>", HTML);
+    return;
+  }
+  const posId = Number(raw);
+  if (Number.isInteger(posId) && posId > 0) {
+    const pos = await getPositionById(posId);
+    if (!pos) {
+      await ctx.reply(`❌ Position #${posId} not found.`);
+      return;
+    }
+    await sendTokenChart(ctx, pos.mintAddress, pos.symbol, pos.lastPriceUsd, pos);
+    return;
+  }
+  const token = await resolveToken(raw);
+  if (!token) {
+    await ctx.reply("❌ Could not resolve Solana token or position.");
+    return;
+  }
+  const open = await getOpenPositions().catch((): OpenPositionState[] => []);
+  const pos = open.find((p) => p.mintAddress === token.mint);
+  await sendTokenChart(ctx, token.mint, token.symbol, token.priceUsd, pos);
+});
 bot.command("trending", (ctx) => showTrending(ctx, true, "send"));
 bot.command("new", (ctx) => showNew(ctx, "send"));
 bot.command("panic", (ctx) => showPanicConfirm(ctx));
@@ -770,11 +874,21 @@ bot.command("cancel", async (ctx) => {
 });
 
 bot.command("status", async (ctx) => {
-  const st = await getSystemStatus();
+  const [st, hbVet, hbExec, hbSnipe] = await Promise.all([
+    getSystemStatus(),
+    redis.get("hb:bot2:vet").catch(() => null),
+    redis.get("hb:bot3:exec").catch(() => null),
+    redis.get("hb:bot4:snipe").catch(() => null),
+  ]);
   const latest = st.latestSnapshotAt ? st.latestSnapshotAt.toISOString().replace("T", " ").slice(0, 19) + " UTC" : "None";
+  const fmtHb = (iso: string | null) => {
+    if (!iso) return "offline";
+    const sec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    return `${sec}s ago`;
+  };
   await ctx.reply(
     [
-      "📊 <b>Stage 1 Recorder Status</b>",
+      "📊 <b>Stage 1 Recorder &amp; Worker Status</b>",
       "",
       `• Total snapshots: ${st.totalSnapshots.toLocaleString("en-US")}`,
       `• 1-min intervals: ${st.intervalsRecorded.toLocaleString("en-US")}`,
@@ -782,8 +896,128 @@ bot.command("status", async (ctx) => {
       `• Actively tracking (6h): ${st.activelyTracking}`,
       `• Gatekeeper qualified: ${st.gatekeeperQualifiedTokens}`,
       `• Latest snapshot: <code>${esc(latest)}</code>`,
+      `• Workers: vet=${fmtHb(hbVet)} | exec=${fmtHb(hbExec)} | snipe=${fmtHb(hbSnipe)}`,
       `• Gatekeeper min liq: $${config.minLiquidityUsd.toLocaleString("en-US")}`,
       `• Mode: <code>${config.executionMode.toUpperCase()}</code>`,
+    ].join("\n"),
+    HTML
+  );
+});
+
+const riskStore = new RiskEngineStore(dbPool);
+
+bot.command("risk", async (ctx) => {
+  const raw = (ctx.match || "").trim();
+  const [sub, ...rest] = raw ? raw.split(/\s+/) : ["status"];
+  const mode = config.executionMode;
+  const [state, pnl, openPositions] = await Promise.all([
+    riskStore.ensureState(mode),
+    getPnlBreakdown(mode),
+    getOpenPositions(),
+  ]);
+  const unrealized = computeUnrealizedPnlSol(openPositions.filter((p) => p.mode === mode));
+  const equity = Math.max(0.01, state.workingCapitalSol + pnl.all.pnlSol + unrealized - state.totalSweptSol);
+
+  if (sub === "unlock") {
+    const note = rest.join(" ").trim();
+    if (!note) {
+      await ctx.reply("Usage: <code>/risk unlock &lt;operator note&gt;</code>", HTML);
+      return;
+    }
+    const next = await riskStore.unlockKillSwitch(mode, `tg:${note}`, equity);
+    await ctx.reply(
+      `✅ <b>Risk Unlocked</b> (<code>${mode.toUpperCase()}</code>)\n` +
+        `• Watermarks re-baselined to <b>${equity.toFixed(4)} SOL</b> (peak=${next.peakEquitySol.toFixed(4)})`,
+      HTML
+    );
+    return;
+  }
+
+  if (sub === "sweep") {
+    const amt = parseAmount(rest[0] || "");
+    if (!Number.isFinite(amt) || amt <= 0) {
+      await ctx.reply("Usage: <code>/risk sweep &lt;SOL_AMOUNT&gt; [label]</code>", HTML);
+      return;
+    }
+    const label = rest[1] || "cold_storage";
+    const next = await riskStore.recordProfitSweep(mode, amt, label);
+    await ctx.reply(
+      `💰 Recorded profit sweep of <b>${amt.toFixed(4)} SOL</b> (${esc(label)}). Total swept: <b>${next.totalSweptSol.toFixed(4)} SOL</b>.`,
+      HTML
+    );
+    return;
+  }
+
+  const peakDdPct = state.peakEquitySol > 0 ? ((state.peakEquitySol - equity) / state.peakEquitySol) * 100 : 0;
+  await ctx.reply(
+    [
+      `🛡️ <b>Risk Engine (${mode.toUpperCase()})</b>`,
+      "",
+      `• Equity (MTM): <b>${equity.toFixed(4)} SOL</b> (unrealized ${unrealized >= 0 ? "+" : ""}${unrealized.toFixed(4)})`,
+      `• Peak Equity: ${state.peakEquitySol.toFixed(4)} SOL (DD: ${peakDdPct.toFixed(2)}%)`,
+      `• Day Start: ${state.dayStartEquitySol.toFixed(4)} SOL`,
+      `• Kill Switch: ${state.killSwitchActive ? `🚨 <b>ACTIVE</b> (${esc(state.killSwitchReason || "locked")})` : "✅ Clear"}`,
+      `• 24h Halt: ${state.haltedUntil && state.haltedUntil.getTime() > Date.now() ? `⏸ Until ${state.haltedUntil.toISOString()}` : "✅ Clear"}`,
+      `• Swept Total: ${state.totalSweptSol.toFixed(4)} SOL`,
+      "",
+      `<i>Commands: /risk unlock &lt;note&gt; · /risk sweep &lt;sol&gt; [label]</i>`,
+    ].join("\n"),
+    HTML
+  );
+});
+
+bot.command("shield", async (ctx) => {
+  const [modelsRes, predRes] = await Promise.all([
+    dbPool.query<{
+      model_version: string;
+      trained_at: Date;
+      status: string;
+      train_samples: number;
+      oos_samples: number;
+      metrics: Record<string, { oos_auc?: number; oos_brier?: number }>;
+      deltas: {
+        avg_oos_auc_delta?: number | null;
+        avg_oos_brier_delta?: number | null;
+      } | null;
+      cadence_hours: number | null;
+    }>(`
+      SELECT model_version, trained_at, status, train_samples, oos_samples, metrics, deltas, cadence_hours
+      FROM shield_models
+      ORDER BY trained_at DESC
+      LIMIT 6
+    `),
+    dbPool.query<{ total: number; pre_entry: number; mid_trade: number }>(`
+      SELECT
+        count(*)::int AS total,
+        count(*) FILTER (WHERE context = 'pre_entry')::int AS pre_entry,
+        count(*) FILTER (WHERE context = 'mid_trade')::int AS mid_trade
+      FROM shield_predictions
+    `),
+  ]);
+
+  const rows = modelsRes.rows;
+  const champ = rows.find((r) => r.status === "champion") || rows[0];
+  if (!champ) {
+    await ctx.reply("🧠 No Predictive Shield models trained yet. Run <code>python -m packages.shield.trainer</code>.", HTML);
+    return;
+  }
+  const m = champ.metrics || {};
+  const preds = predRes.rows[0] || { total: 0, pre_entry: 0, mid_trade: 0 };
+  const promoted = rows.filter((r) => r.status === "champion" || r.status === "retired").length;
+  const dStr =
+    champ.deltas?.avg_oos_auc_delta !== undefined && champ.deltas?.avg_oos_auc_delta !== null
+      ? ` (ΔAUC ${champ.deltas.avg_oos_auc_delta >= 0 ? "+" : ""}${champ.deltas.avg_oos_auc_delta})`
+      : "";
+
+  await ctx.reply(
+    [
+      `🧠 <b>Predictive Shield Self-Learning</b>`,
+      "",
+      `• Active Champion: <code>${esc(champ.model_version)}</code>${esc(dStr)}`,
+      `• Train / OOS: ${champ.train_samples} / ${champ.oos_samples} samples`,
+      `• OOS AUCs: rug=<b>${m.is_rug?.oos_auc ?? "-"}</b> | dump5m=<b>${m.is_dump_5m?.oos_auc ?? "-"}</b> | win2x=<b>${m.is_winner_2x?.oos_auc ?? "-"}</b>`,
+      `• Cadence: every 24h | Recent runs: ${rows.length} (promoted: ${promoted})`,
+      `• Live telemetry: ${preds.total} scores (pre=${preds.pre_entry}, mid=${preds.mid_trade})`,
     ].join("\n"),
     HTML
   );
@@ -1172,6 +1406,15 @@ bot.callbackQuery(/^posr:/, async (ctx) => {
   await ack(ctx, "Refreshed.");
   await showPosition(ctx, Number(arg(ctx, 1)), "edit");
 });
+bot.callbackQuery(/^posc:/, async (ctx) => {
+  await ack(ctx, "Rendering chart…");
+  const pos = await getPositionById(Number(arg(ctx, 1)));
+  if (!pos) {
+    await ctx.reply("❌ Position not found.");
+    return;
+  }
+  await sendTokenChart(ctx, pos.mintAddress, pos.symbol, pos.lastPriceUsd, pos);
+});
 bot.callbackQuery(/^posm:/, async (ctx) => {
   await ack(ctx);
   const mint = arg(ctx, 1);
@@ -1456,6 +1699,15 @@ bot.callbackQuery(/^track:/, async (ctx) => {
   await ack(ctx, inserted ? `Tracking ${s.token.symbol} for 6h` : `${s.token.symbol} is already tracked`);
 });
 
+bot.callbackQuery(/^chart:/, async (ctx) => {
+  const mint = arg(ctx, 1);
+  await ack(ctx, "Rendering chart…");
+  const s = await loadTokenSession(mint).catch(() => null);
+  const open = await getOpenPositions().catch((): OpenPositionState[] => []);
+  const pos = open.find((p) => p.mintAddress === mint);
+  await sendTokenChart(ctx, mint, s?.token.symbol, s?.token.priceUsd, pos);
+});
+
 bot.callbackQuery(/^buyc:/, async (ctx) => {
   const mint = arg(ctx, 1);
   const s = await sessionFor(ctx, mint);
@@ -1559,6 +1811,39 @@ async function startAlertListener(): Promise<void> {
   });
 }
 
+const watchdogAlertedAt = new Map<string, number>();
+let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+
+function startHeartbeatWatchdog(): void {
+  const startedAt = Date.now();
+  watchdogTimer = setInterval(async () => {
+    // Allow 3 minutes after gateway startup before alerting on missing heartbeats
+    if (Date.now() - startedAt < 180_000) return;
+    try {
+      const [hbExec, hbVet] = await Promise.all([
+        redis.get("hb:bot3:exec").catch(() => null),
+        redis.get("hb:bot2:vet").catch(() => null),
+      ]);
+      const now = Date.now();
+      const checkWorker = async (name: string, iso: string | null, maxAgeMs: number) => {
+        const age = iso ? now - new Date(iso).getTime() : Infinity;
+        if (age > maxAgeMs) {
+          const last = watchdogAlertedAt.get(name) ?? 0;
+          if (now - last >= 15 * 60_000) {
+            watchdogAlertedAt.set(name, now);
+            const msg = `⚠️ *WATCHDOG*: \`${name}\` heartbeat stale (${iso ? `${Math.round(age / 1000)}s ago` : "missing"}). Check worker health.`;
+            for (const chatId of config.telegramAllowedChatIds) await sendAlert(chatId, msg);
+          }
+        }
+      };
+      await checkWorker("bot3-exec", hbExec, 5 * 60_000);
+      await checkWorker("bot2-vet", hbVet, 5 * 60_000);
+    } catch {
+      /* ignore transient redis hiccup */
+    }
+  }, 60_000);
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
@@ -1571,6 +1856,7 @@ async function start(): Promise<void> {
     );
   }
   await startAlertListener();
+  startHeartbeatWatchdog();
   startDashboard();
 
   try {
@@ -1589,7 +1875,9 @@ async function start(): Promise<void> {
       { command: "copy", description: "Wallet tracker & copy-buy" },
       { command: "quote", description: "Jupiter quote + price impact" },
       { command: "settings", description: "Presets, slippage, tip, auto-buy" },
-      { command: "status", description: "Recorder health" },
+      { command: "risk", description: "Risk engine MTM status, unlock, sweep" },
+      { command: "shield", description: "Predictive Shield self-learning metrics" },
+      { command: "status", description: "Recorder & worker health" },
       { command: "panic", description: "Liquidate all non-control positions" },
       { command: "help", description: "All commands" },
     ]);
@@ -1618,6 +1906,7 @@ async function start(): Promise<void> {
 }
 
 async function shutdown(): Promise<void> {
+  if (watchdogTimer) clearInterval(watchdogTimer);
   for (const key of Array.from(liveCards.keys())) stopLive(key);
   bot.stop();
   await alertSub.quit();

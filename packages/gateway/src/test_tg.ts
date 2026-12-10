@@ -5,7 +5,10 @@ import type { BotSettings, DbTokenHistory } from "./db.js";
 import type { OpenPositionState } from "./exit_analyzer.js";
 import type { GatekeeperReport } from "./gatekeeper.js";
 import type { ResolvedToken } from "./parser.js";
-import { buildTokenKeyboard, formatTokenCard } from "./tg/card.js";
+import { buildTokenKeyboard, formatTokenCard, socialLinks } from "./tg/card.js";
+import { renderPriceChartPng } from "./tg/chart.js";
+import { formatJournalHtml, summarizeClosedTrades } from "./journal.js";
+import { inspectMetadataUrl } from "./tg/url_safety.js";
 import {
   bar, dot, esc, findHtmlError, fmtAgeMinutes, fmtPct, fmtPrice, fmtSignedSol, fmtSol, fmtTokens, fmtUsd, htmlToPlain,
   shortAddr, stripMarkdown,
@@ -205,6 +208,74 @@ async function main(): Promise<void> {
     assert.ok(discoveryView("trend", [], { gkOnly: true }).text.includes("Nothing matching"));
     const b = { mode: "paper" as const, day: { trades: 0, wins: 0, pnlSol: 0 }, week: { trades: 0, wins: 0, pnlSol: 0 }, month: { trades: 0, wins: 0, pnlSol: 0 }, all: { trades: 0, wins: 0, pnlSol: 0 }, volumeSol: 0, bestSol: null, worstSol: null, avgHoldMin: null };
     assert.ok(pnlReport(b, { count: 0, deployedSol: 0, unrealizedSol: 0 }).text.includes("PnL"));
+  });
+
+  console.log("url safety + png chart + journal");
+  await t("inspectMetadataUrl allows safe domains and blocks phishing/drainers", () => {
+    assert.equal(inspectMetadataUrl("https://x.com/solana").safe, true);
+    assert.equal(inspectMetadataUrl("https://pumpshiba.xyz/").safe, true);
+    assert.equal(inspectMetadataUrl("javascript:alert(1)").safe, false);
+    assert.equal(inspectMetadataUrl("grokbot://app/v1/bot-template?id=1").safe, false);
+    assert.equal(inspectMetadataUrl("https://xn--pple-43d.com").safe, false);
+    assert.equal(inspectMetadataUrl("http://127.0.0.1/claim").safe, false);
+    assert.equal(inspectMetadataUrl("https://user:pass@evil.com").safe, false);
+    assert.equal(inspectMetadataUrl("https://bit.ly/3xDrainer").safe, false);
+    assert.equal(inspectMetadataUrl("https://my-airdrop-claim.xyz").safe, false);
+    assert.equal(inspectMetadataUrl("https://dexscreener-verify.com").safe, false);
+    assert.equal(inspectMetadataUrl("https://pump-fun-claim.com").safe, false);
+  });
+  await t("socialLinks neutralizes suspicious metadata links", () => {
+    const phishToken = token();
+    phishToken.rawPair!.info = {
+      socials: [
+        { type: "twitter", url: "https://x.com/legit" },
+        { type: "telegram", url: "https://bit.ly/phish" },
+      ],
+      websites: [{ url: "https://xn--80ak6aa92e.com" }],
+    };
+    const rendered = socialLinks(phishToken).join(" · ");
+    assert.ok(rendered.includes(`<a href="https://x.com/legit">𝕏</a>`));
+    assert.ok(!rendered.includes("bit.ly/phish"));
+    assert.ok(!rendered.includes("xn--80ak6aa92e"));
+    assert.ok(rendered.includes("⚠️ TG (blocked: URL shortener)"));
+    assert.ok(rendered.includes("⚠️ Web (blocked: punycode/IDN host)"));
+    assert.equal(findHtmlError(rendered), null);
+  });
+  await t("renderPriceChartPng outputs valid PNG for empty, single, flat, and multi-point series", () => {
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const pts of [
+      [],
+      [{ tsMs: 1000, priceUsd: 0.001 }],
+      [{ tsMs: 1000, priceUsd: 1 }, { tsMs: 2000, priceUsd: 1 }],
+      [
+        { tsMs: 1000, priceUsd: 1.0 },
+        { tsMs: 2000, priceUsd: 1.25 },
+        { tsMs: 3000, priceUsd: 1.15 },
+        { tsMs: 4000, priceUsd: 1.4 },
+      ],
+    ]) {
+      const buf = renderPriceChartPng(pts, { entryPriceUsd: 1.0, peakPriceUsd: 1.4, stopPriceUsd: 0.9 });
+      assert.ok(buf.subarray(0, 8).equals(sig), "missing PNG signature");
+      assert.ok(buf.includes(Buffer.from("IHDR")));
+      assert.ok(buf.includes(Buffer.from("IDAT")));
+      assert.ok(buf.includes(Buffer.from("IEND")));
+    }
+  });
+  await t("journal summarizes closed trades and renders valid Telegram HTML", () => {
+    const now = Date.now();
+    const trades = [
+      { id: 1, symbol: "WIN<1>", mintAddress: MINT, strategy: "exp-002", entrySol: 0.1, realizedSol: 0.18, pnlSol: 0.08, pnlPct: 80, exitReason: "TRAIL_STOP", openedAt: new Date(now - 3_600_000), closedAt: new Date(now) },
+      { id: 2, symbol: "LOSS&2", mintAddress: MINT, strategy: "snipe", entrySol: 0.1, realizedSol: 0.06, pnlSol: -0.04, pnlPct: -40, exitReason: "HARD_STOP", openedAt: new Date(now - 1_800_000), closedAt: new Date(now) },
+    ];
+    const summary = summarizeClosedTrades(trades, "paper", 7);
+    assert.equal(summary.totalTrades, 2);
+    assert.equal(summary.wins, 1);
+    assert.ok(Math.abs(summary.netPnlSol - 0.04) < 1e-9);
+    assert.ok(Math.abs((summary.profitFactor ?? 0) - 2.0) < 1e-9);
+    const html = formatJournalHtml(summary, "Good risk discipline.");
+    assert.equal(findHtmlError(html), null);
+    assert.ok(html.includes("WIN&lt;1&gt;"));
+    assert.ok(html.includes("Good risk discipline."));
   });
 
   console.log("telegram HTML validity");

@@ -102,6 +102,52 @@ async function rawBalanceOf(mint: string): Promise<bigint | null> {
 }
 
 /**
+ * Parses confirmed on-chain transaction balance changes for the burner wallet so live
+ * entries and exits record exact realized SOL and raw token amounts rather than estimates.
+ */
+async function parseExecutedSwapFill(
+  signature: string,
+  walletAddress: string,
+  targetMint: string
+): Promise<{ solDelta: number | null; rawTokenDelta: string | null }> {
+  try {
+    const tx = await solanaConnection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (!tx?.meta) return { solDelta: null, rawTokenDelta: null };
+
+    const keys = tx.transaction.message.getAccountKeys().staticAccountKeys.map((k) => k.toBase58());
+    const walletIdx = keys.indexOf(walletAddress);
+    const solDelta =
+      walletIdx >= 0 && tx.meta.preBalances[walletIdx] !== undefined && tx.meta.postBalances[walletIdx] !== undefined
+        ? (tx.meta.postBalances[walletIdx] - tx.meta.preBalances[walletIdx]) / LAMPORTS_PER_SOL
+        : null;
+
+    const sumForOwnerMint = (arr: typeof tx.meta.preTokenBalances) => {
+      let sum = 0n;
+      let found = false;
+      for (const b of arr || []) {
+        if (b.owner === walletAddress && b.mint === targetMint) {
+          sum += BigInt(b.uiTokenAmount?.amount || "0");
+          found = true;
+        }
+      }
+      return { sum, found };
+    };
+
+    const preTok = sumForOwnerMint(tx.meta.preTokenBalances);
+    const postTok = sumForOwnerMint(tx.meta.postTokenBalances);
+    const rawTokenDelta =
+      preTok.found || postTok.found ? (postTok.sum - preTok.sum).toString() : null;
+
+    return { solDelta, rawTokenDelta };
+  } catch {
+    return { solDelta: null, rawTokenDelta: null };
+  }
+}
+
+/**
  * Dynamically fetches active Jito Block Engine tip accounts via JSON-RPC `getTipAccounts`.
  */
 export async function getJitoTipAccounts(): Promise<string[]> {
@@ -407,17 +453,23 @@ export async function executeBuyOrder(
     const preBal = await rawBalanceOf(outputMint);
     const { bundleId, signature } = await submitJupiterJitoSwap(quote, jitoTipSol);
     await waitForLanding(signature);
-    // Use the real balance change, not the quote estimate, so later sells size correctly.
+    // Prefer exact confirmed tx meta token delta; fall back to wallet balance diff, then quote estimate.
     let tokensOut = quote.outAmount;
-    const postBal = await rawBalanceOf(outputMint);
-    if (preBal !== null && postBal !== null && postBal > preBal) {
-      tokensOut = (postBal - preBal).toString();
+    const kpAddr = Keypair.fromSecretKey(bs58.decode(config.burnerPrivateKey)).publicKey.toBase58();
+    const parsed = await parseExecutedSwapFill(signature, kpAddr, outputMint);
+    if (parsed.rawTokenDelta && BigInt(parsed.rawTokenDelta) > 0n) {
+      tokensOut = parsed.rawTokenDelta;
+    } else {
+      const postBal = await rawBalanceOf(outputMint);
+      if (preBal !== null && postBal !== null && postBal > preBal) {
+        tokensOut = (postBal - preBal).toString();
+      }
     }
     return {
       mode: "live",
       ok: true,
       mint: outputMint,
-      solAmount,
+      solAmount: parsed.solDelta !== null && parsed.solDelta < 0 ? Number(Math.abs(parsed.solDelta).toFixed(6)) : solAmount,
       estimatedTokensOut: tokensOut,
       priceImpactPct,
       jitoTipSol,
@@ -529,12 +581,16 @@ export async function executeSellOrder(
   try {
     const { bundleId, signature } = await submitJupiterJitoSwap(quote, jitoTipSol);
     await waitForLanding(signature);
+    const kpAddr = Keypair.fromSecretKey(bs58.decode(config.burnerPrivateKey)).publicKey.toBase58();
+    const parsed = await parseExecutedSwapFill(signature, kpAddr, inputMint);
+    const actualSolOut =
+      parsed.solDelta !== null && parsed.solDelta > 0 ? Number(parsed.solDelta.toFixed(6)) : solOut;
     return {
       mode: "live",
       ok: true,
       mint: inputMint,
       rawTokenAmount,
-      solOut,
+      solOut: actualSolOut,
       priceImpactPct,
       jitoTipSol,
       bundleId,

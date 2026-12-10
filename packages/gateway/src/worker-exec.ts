@@ -11,7 +11,7 @@
  *     Jupiter quoted impact vs. constant-product modeled impact.
  */
 import { LAMPORTS_PER_SOL } from "@solana/web3.js";
-import { RiskEngineStore } from "@trading-os/risk";
+import { computeUnrealizedPnlSol, RiskEngineStore } from "@trading-os/risk";
 import { Redis } from "ioredis";
 import { config } from "./config.js";
 import {
@@ -22,8 +22,9 @@ import {
   getBotSettings,
   getOpenLimitOrders,
   getOpenPositions,
-  getPnlBreakdown,
   getPositionById,
+  getRecentSymbolCollisionCount,
+  getRiskPnlBreakdown,
   getSnapshotTicksSince,
   getWatchedWallets,
   getWatchlist,
@@ -33,6 +34,7 @@ import {
   pushToExecQueue,
   recordPaperFill,
   recordPositionExit,
+  redis,
   touchWatchlistAlert,
   updateLimitOrderStatus,
   updatePaperFillLatency,
@@ -66,7 +68,7 @@ import {
   scoreWithShield,
   type ShieldFeatures,
 } from "./shield.js";
-import { scanWalletForNewBuys } from "./wallet.js";
+import { getWalletBalances, scanWalletForNewBuys } from "./wallet.js";
 
 interface DexLivePair {
   chainId: string;
@@ -433,10 +435,16 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
   }
 
   // 1. Deterministic Risk Engine check (packages/risk/ — RULES.md §2, sleeve isolation, drawdown halts)
-  const [openPositions, pnl] = await Promise.all([
+  // Exclude scientific control-arm positions (`exp-002-protocol-6h`) from equity & slot limits.
+  const [openPositions, riskPnl] = await Promise.all([
     getOpenPositions(),
-    getPnlBreakdown(config.executionMode),
+    getRiskPnlBreakdown(config.executionMode),
   ]);
+
+  const modeOpenPositions = openPositions.filter(
+    (p) => p.mode === config.executionMode && p.strategy !== "exp-002-protocol-6h"
+  );
+  const unrealizedPnlSol = computeUnrealizedPnlSol(modeOpenPositions);
 
   const riskDecision = await riskStore.evaluateAndPersistEntry({
     mode: config.executionMode,
@@ -444,11 +452,10 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
     strategy: job.strategy,
     requestedSol: job.solAmount,
     requestedSlippageBps: job.slippageBps,
-    openPositions: openPositions
-      .filter((p) => p.mode === config.executionMode)
-      .map((p) => ({ mintAddress: p.mintAddress, strategy: p.strategy })),
-    totalRealizedPnlSol: pnl.all.pnlSol,
-    dailyRealizedPnlSol: pnl.day.pnlSol,
+    openPositions: modeOpenPositions.map((p) => ({ mintAddress: p.mintAddress, strategy: p.strategy })),
+    totalRealizedPnlSol: riskPnl.allPnlSol,
+    unrealizedPnlSol,
+    dailyRealizedPnlSol: riskPnl.dailyPnlSol,
   });
 
   if (!riskDecision.allowed) {
@@ -489,8 +496,11 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
       console.warn(`[shield] Could not resolve ${job.symbol}; pre-entry shield skipped (no fabricated inputs).`);
     }
     const shieldAudit = resolvedForShield ? await auditToken(resolvedForShield) : undefined;
+    const copycatCount = resolvedForShield
+      ? await getRecentSymbolCollisionCount(resolvedForShield.symbol, resolvedForShield.mint)
+      : 0;
     const preFeatures: ShieldFeatures | null = resolvedForShield
-      ? buildShieldFeaturesFromToken(resolvedForShield, shieldAudit, 0)
+      ? buildShieldFeaturesFromToken(resolvedForShield, shieldAudit, copycatCount)
       : null;
     const shieldRes = preFeatures ? scoreWithShield(preFeatures) : null;
     if (preFeatures && shieldRes) {
@@ -869,14 +879,102 @@ async function evaluateWatchlistAlerts(
 
 const lastMidShieldLogAt = new Map<number, number>();
 const MID_SHIELD_LOG_INTERVAL_MS = 5 * 60 * 1000;
+let lastMtmCheckAt = 0;
+let lastReconcileAt = 0;
+const zeroBalanceStrikes = new Map<number, number>();
+const orphanAlertedMints = new Set<string>();
+
+async function reconcileLiveWallet(openPositions: OpenPositionState[]): Promise<void> {
+  if (config.executionMode !== "live") return;
+  const now = Date.now();
+  if (now - lastReconcileAt < 45_000) return;
+  lastReconcileAt = now;
+
+  try {
+    const snap = await getWalletBalances();
+    if (!snap) return;
+    const onChainByMint = new Map(snap.tokens.map((t) => [t.mint, BigInt(t.rawAmount)]));
+    const liveOpen = openPositions.filter((p) => p.mode === "live");
+    const liveMints = new Set(liveOpen.map((p) => p.mintAddress));
+
+    for (const pos of liveOpen) {
+      const rawBal = onChainByMint.get(pos.mintAddress) ?? 0n;
+      if (rawBal <= 0n) {
+        const strikes = (zeroBalanceStrikes.get(pos.id) ?? 0) + 1;
+        zeroBalanceStrikes.set(pos.id, strikes);
+        if (strikes >= 2) {
+          zeroBalanceStrikes.delete(pos.id);
+          await recordPositionExit({
+            posId: pos.id,
+            entrySol: pos.entrySol,
+            soldPctOfOriginal: pos.remainingPct,
+            newRemainingPct: 0,
+            closesPosition: true,
+            priceUsd: pos.lastPriceUsd,
+            liquidityUsd: pos.lastLiquidityUsd,
+            peakPriceUsd: pos.peakPriceUsd,
+            peakLiquidityUsd: pos.peakLiquidityUsd,
+            solProceeds: 0,
+            totalRealizedSol: pos.realizedSol,
+            eventType: "RECONCILED_ZERO_BAL",
+            reason: "On-chain burner wallet balance is 0 across 2 reconciliation scans; marked closed.",
+          });
+          await publishAlert(
+            `⚠️ *WALLET RECONCILER* — Closed *${pos.symbol}* (#${pos.id}): on-chain balance is 0.`
+          );
+        }
+      } else {
+        zeroBalanceStrikes.delete(pos.id);
+      }
+    }
+
+    for (const tok of snap.tokens) {
+      if (BigInt(tok.rawAmount) > 0n && !liveMints.has(tok.mint) && !orphanAlertedMints.has(tok.mint)) {
+        orphanAlertedMints.add(tok.mint);
+        await publishAlert(
+          `⚠️ *ORPHAN TOKEN DETECTED* in burner wallet: \`${tok.mint}\` (ui=${tok.uiAmount.toLocaleString("en-US")}) has no open live position.`
+        );
+      }
+    }
+  } catch (err) {
+    console.warn("[bot-3:reconcile] Wallet reconciliation error:", (err as Error).message);
+  }
+}
 
 async function runWatcherTick(): Promise<void> {
   const tickStartedAt = new Date();
+  void redis.set("hb:bot3:exec", tickStartedAt.toISOString(), "EX", 120).catch(() => {});
+
   const [openPositions, openOrders, watchlist] = await Promise.all([
     getOpenPositions(),
     getOpenLimitOrders(),
     getWatchlist(),
   ]);
+
+  await reconcileLiveWallet(openPositions);
+
+  if (Date.now() - lastMtmCheckAt >= 15_000) {
+    lastMtmCheckAt = Date.now();
+    try {
+      const riskPnl = await getRiskPnlBreakdown(config.executionMode);
+      const modeOpen = openPositions.filter(
+        (p) => p.mode === config.executionMode && p.strategy !== "exp-002-protocol-6h"
+      );
+      const mtm = await riskStore.checkMarkToMarketBreach({
+        mode: config.executionMode,
+        totalRealizedPnlSol: riskPnl.allPnlSol,
+        unrealizedPnlSol: computeUnrealizedPnlSol(modeOpen),
+        dailyRealizedPnlSol: riskPnl.dailyPnlSol,
+      });
+      if ((mtm.triggerKillSwitch || mtm.triggerDailyHalt) && mtm.reason) {
+        await publishAlert(
+          `🚨 *MTM RISK ${mtm.triggerKillSwitch ? "KILL SWITCH" : "24H HALT"}*\n• ${mtm.reason}`
+        );
+      }
+    } catch (err) {
+      console.warn("[bot-3:risk] MTM drawdown check error:", (err as Error).message);
+    }
+  }
 
   if (
     lastWatcherTickAt &&

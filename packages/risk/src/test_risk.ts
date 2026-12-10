@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   classifySleeve,
+  computeUnrealizedPnlSol,
   DEFAULT_RISK_POLICY,
   evaluateEntryRisk,
   type RiskSnapshotState,
@@ -256,6 +257,36 @@ const entryParams = {
   const store = new RiskEngineStore(pool as never);
   await assert.rejects(() => store.unlockKillSwitch("paper", "x", 0));
   await assert.rejects(() => store.unlockKillSwitch("paper", "x", Number.NaN));
+}
+
+// ── Unrealized PnL & Mark-to-Market drawdown checks ──
+{
+  const u = computeUnrealizedPnlSol([
+    { entrySol: 0.2, remainingPct: 100, entryPriceUsd: 1.0, lastPriceUsd: 0.5, realizedSol: 0 },
+    { entrySol: 0.2, remainingPct: 50, entryPriceUsd: 1.0, lastPriceUsd: 2.0, realizedSol: 0.2 },
+  ]);
+  assert.equal(u, 0.1);
+
+  const { pool, row } = makeFakePool({
+    mode: "paper",
+    working_capital_sol: 10,
+    peak_equity_sol: 10,
+    day_start_equity_sol: 10,
+    day_start_date: new Date().toISOString().slice(0, 10),
+    halted_until: null,
+    kill_switch_active: false,
+    kill_switch_reason: null,
+    total_swept_sol: 0,
+  });
+  const store = new RiskEngineStore(pool as never);
+  const mtm = await store.checkMarkToMarketBreach({
+    mode: "paper",
+    totalRealizedPnlSol: 0,
+    unrealizedPnlSol: -1.1, // -11% unrealized drawdown trips kill switch even without realized closes
+    dailyRealizedPnlSol: 0,
+  });
+  assert.equal(mtm.triggerKillSwitch, true);
+  assert.equal(row.kill_switch_active, true);
 }
 
 console.log("✅ All @trading-os/risk unit tests passed");

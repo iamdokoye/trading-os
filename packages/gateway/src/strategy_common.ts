@@ -1,6 +1,12 @@
 import { config } from "./config.js";
-import { hasPositionForMint, publishAlert, pushToExecQueue } from "./db.js";
-import { auditToken, type GatekeeperReport } from "./gatekeeper.js";
+import {
+  getRecentSymbolCollisionCount,
+  hasPositionForMint,
+  publishAlert,
+  pushToExecQueue,
+  recordGatekeeperAudit,
+} from "./db.js";
+import { auditToken, extractGatekeeperFlags, type GatekeeperReport } from "./gatekeeper.js";
 import { resolveToken, type ResolvedToken } from "./parser.js";
 import {
   buildShieldFeaturesFromToken,
@@ -17,10 +23,16 @@ export interface VetAndEnqueueParams {
   slippageBps?: number;
   score: number;
   rationale: string;
+  /** Optional pre-resolved token to avoid duplicate DexScreener lookups. */
+  resolved?: ResolvedToken;
+  /** Optional pre-computed Gatekeeper report to avoid duplicate RPC + Jupiter checks. */
+  audit?: GatekeeperReport;
   /** Snipe strategies relax the 15-minute minimum pool age gate while keeping all safety/honeypot checks. */
   allowFreshPool?: boolean;
   /** Maximum acceptable Predictive Shield p_rug probability (default 0.85, tighter for snipes). */
   maxRugProb?: number;
+  /** Minimum required Predictive Shield p_winner_2x probability (optional, filters flat dead-money setups). */
+  minWinner2xProb?: number;
   minLiquidityUsd?: number;
 }
 
@@ -31,7 +43,7 @@ export async function vetAndEnqueueSignal(
     return { enqueued: false, reason: `Already holding ${params.strategy} position for ${params.mint}` };
   }
 
-  const resolved: ResolvedToken | null = await resolveToken(params.mint);
+  const resolved: ResolvedToken | null = params.resolved ?? (await resolveToken(params.mint));
   if (!resolved) {
     return { enqueued: false, reason: "Token could not be resolved on DexScreener" };
   }
@@ -44,9 +56,26 @@ export async function vetAndEnqueueSignal(
     };
   }
 
-  const audit: GatekeeperReport = await auditToken(resolved, {
-    requireHoneypotVerified: Boolean(params.allowFreshPool),
-  });
+  const audit: GatekeeperReport =
+    params.audit ??
+    (await auditToken(resolved, {
+      requireHoneypotVerified: Boolean(params.allowFreshPool),
+      requireBundleCheck: Boolean(params.allowFreshPool),
+    }));
+  if (!params.audit) {
+    const flags = extractGatekeeperFlags(audit);
+    void recordGatekeeperAudit({
+      mintAddress: resolved.mint,
+      poolAddress: resolved.poolAddress,
+      source: params.strategy,
+      passed: audit.passed,
+      priceUsd: resolved.priceUsd,
+      liquidityUsd: resolved.liquidityUsd,
+      failureFlags: flags.failureFlags,
+      warningFlags: flags.warningFlags,
+      latencyMs: audit.latencyMs,
+    });
+  }
   // For snipes, allow poolAgeMinutes < minPoolAgeMinutes ONLY if that was the sole failure
   const nonAgeFailures = params.allowFreshPool
     ? audit.failures.filter((f) => !f.includes("block-0 PVP zone"))
@@ -59,10 +88,12 @@ export async function vetAndEnqueueSignal(
     };
   }
 
-  const features = buildShieldFeaturesFromToken(resolved, audit, 0);
+  const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
+  const features = buildShieldFeaturesFromToken(resolved, audit, copycatCount);
   const shield = scoreWithShield(features, {
     maxRugProb: params.maxRugProb ?? 0.85,
     emergencyDumpProb: 0.88,
+    minWinner2xProb: params.minWinner2xProb,
   });
 
   void recordShieldPrediction({
