@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Redis } from "ioredis";
 import { config } from "./config.js";
 import {
   cancelLimitOrder,
@@ -808,12 +809,153 @@ function send(res: http.ServerResponse, status: number, body: string, type: stri
   res.end(body);
 }
 
+interface SseClient {
+  res: http.ServerResponse;
+  cohort: string | null;
+  chatId: string | null;
+  authMode: "tma" | "browser";
+}
+
+function formatSseEvent(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
 export function startDashboard(): http.Server {
+  const sseClients = new Set<SseClient>();
+  let streamTimer: ReturnType<typeof setInterval> | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let streamInFlight = false;
+  let streamSub: Redis | null = null;
+
+  const broadcastSnapshots = async () => {
+    if (sseClients.size === 0 || streamInFlight) return;
+    streamInFlight = true;
+    try {
+      // Group clients by (cohort, chatId, authMode) so multiple open tabs share one DB query pass
+      const groups = new Map<string, { params: SseClient; targets: SseClient[] }>();
+      for (const client of sseClients) {
+        if (client.res.writableEnded) {
+          sseClients.delete(client);
+          continue;
+        }
+        const key = `${client.cohort ?? ""}|${client.chatId ?? ""}|${client.authMode}`;
+        const g = groups.get(key);
+        if (g) g.targets.push(client);
+        else groups.set(key, { params: client, targets: [client] });
+      }
+
+      for (const { params, targets } of groups.values()) {
+        const snap = await buildSnapshot(params.cohort, params.chatId, params.authMode);
+        const payload = formatSseEvent("snapshot", snap);
+        for (const c of targets) {
+          try {
+            c.res.write(payload);
+          } catch {
+            sseClients.delete(c);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[dashboard] SSE broadcast error:", (err as Error).message);
+    } finally {
+      streamInFlight = false;
+    }
+  };
+
+  const ensureStreamHub = () => {
+    if (streamTimer) return;
+    streamTimer = setInterval(() => void broadcastSnapshots(), 1500);
+    pingTimer = setInterval(() => {
+      for (const c of sseClients) {
+        try {
+          c.res.write(": ping\n\n");
+        } catch {
+          sseClients.delete(c);
+        }
+      }
+    }, 15_000);
+
+    // Also push immediately (debounced 250ms) on live migration/alert Redis events
+    streamSub = new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
+    streamSub.on("error", () => {});
+    streamSub
+      .subscribe("trading_os:alerts", "trading_os:migrations", "events:migrations")
+      .catch(() => {});
+    streamSub.on("message", () => {
+      if (sseClients.size === 0 || wakeTimer) return;
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        void broadcastSnapshots();
+      }, 250);
+    });
+  };
+
+  const stopStreamHubIfEmpty = () => {
+    if (sseClients.size > 0) return;
+    if (streamTimer) {
+      clearInterval(streamTimer);
+      streamTimer = null;
+    }
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (wakeTimer) {
+      clearTimeout(wakeTimer);
+      wakeTimer = null;
+    }
+    if (streamSub) {
+      void streamSub.quit().catch(() => {});
+      streamSub = null;
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://localhost");
 
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
       send(res, 200, fs.readFileSync(PAGE_PATH, "utf8"), "text/html; charset=utf-8");
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/stream") {
+      const authRes = authenticateDashboardRequest(req.headers.authorization || "");
+      if (!authRes.ok) {
+        send(res, 401, JSON.stringify({ error: "unauthorized" }), "application/json");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.flushHeaders?.();
+
+      const client: SseClient = {
+        res,
+        cohort: url.searchParams.get("cohort"),
+        chatId: authRes.chatId,
+        authMode: authRes.authMode,
+      };
+      sseClients.add(client);
+      ensureStreamHub();
+
+      req.on("close", () => {
+        sseClients.delete(client);
+        stopStreamHubIfEmpty();
+      });
+
+      try {
+        const initial = await buildSnapshot(client.cohort, client.chatId, client.authMode);
+        if (!res.writableEnded) {
+          res.write(formatSseEvent("snapshot", initial));
+        }
+      } catch (err) {
+        console.warn("[dashboard] initial SSE snapshot failed:", (err as Error).message);
+      }
       return;
     }
 
@@ -913,6 +1055,16 @@ export function startDashboard(): http.Server {
     }
 
     send(res, 404, "not found", "text/plain");
+  });
+
+  server.on("close", () => {
+    for (const c of sseClients) {
+      try {
+        c.res.end();
+      } catch {}
+    }
+    sseClients.clear();
+    stopStreamHubIfEmpty();
   });
 
   server.listen(config.dashboardPort, config.dashboardHost, () => {

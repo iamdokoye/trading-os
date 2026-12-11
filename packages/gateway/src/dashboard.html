@@ -90,16 +90,19 @@
   .empty { color: var(--hint); padding: 14px 0; text-align: center; }
   .authBox { max-width: 420px; margin: 40px auto; }
   .hidden { display: none; }
+  @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .liveDot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--up); margin-right: 5px; animation: pulseDot 1.4s ease-in-out infinite; }
 </style>
 </head>
 <body>
   <div class="topbar">
     <div>
-      <h1>Trading OS <span id="modeBadge" class="pill">…</span> <span id="authBadge" class="pill">…</span></h1>
+      <h1>Trading OS <span id="modeBadge" class="pill">…</span> <span id="authBadge" class="pill">…</span> <span id="liveBadge" class="pill">CONNECTING</span></h1>
       <div class="sub" id="updated">Loading…</div>
     </div>
     <div class="controls">
       <select id="cohort" aria-label="Cohort"></select>
+      <button id="pauseBtn" class="btn">Pause</button>
       <button id="lockBtn" class="btn hidden">Lock</button>
     </div>
   </div>
@@ -239,6 +242,21 @@ let currentView = "overview";
 let currentArm = "managed";
 let lastData = null;
 let selectedCohort = null;
+let streamPaused = false;
+let streamAbort = null;
+let reconnectTimer = null;
+let lastFrameAt = 0;
+
+function setLiveStatus(state, label) {
+  const b = $("liveBadge");
+  b.className = "pill " + (state === "live" ? "online" : state === "paused" ? "stale" : "offline");
+  b.replaceChildren();
+  if (state === "live") {
+    b.append(el("span", { class: "liveDot" }), label || "LIVE");
+  } else {
+    b.textContent = label || state.toUpperCase();
+  }
+}
 
 // Support ?token=... in browser URL once, then strip from URL bar and store in sessionStorage.
 const urlParams = new URLSearchParams(window.location.search);
@@ -260,7 +278,7 @@ $("tokenSubmit").addEventListener("click", () => {
   if (!tok) return;
   sessionStorage.setItem("dash_token", tok);
   $("authError").textContent = "";
-  load();
+  restartStream();
 });
 $("tokenInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("tokenSubmit").click();
@@ -269,8 +287,19 @@ $("lockBtn").addEventListener("click", () => {
   sessionStorage.removeItem("dash_token");
   location.reload();
 });
+$("pauseBtn").addEventListener("click", () => {
+  streamPaused = !streamPaused;
+  $("pauseBtn").textContent = streamPaused ? "Resume" : "Pause";
+  if (streamPaused) {
+    if (streamAbort) streamAbort.abort();
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    setLiveStatus("paused", "PAUSED");
+  } else {
+    restartStream();
+  }
+});
 
-$("cohort").addEventListener("change", (e) => { selectedCohort = e.target.value; load(); });
+$("cohort").addEventListener("change", (e) => { selectedCohort = e.target.value; restartStream(); });
 $("mainNav").addEventListener("click", (e) => {
   const v = e.target.dataset && e.target.dataset.view;
   if (!v) return;
@@ -327,22 +356,22 @@ function renderOverview(d) {
 
   $("botsGrid").replaceChildren(
     botCard("bot1-recorder", b.recorder.status, b.recorder.role, [
-      "Snapshots: " + Number(b.recorder.totalSnapshots).toLocaleString() + " · latest " + (b.recorder.snapshotAgeSec != null ? b.recorder.snapshotAgeSec + "s ago" : "none"),
+      el("span", { dataset: { liveTs: b.recorder.latestSnapshotAt || "", livePrefix: "Snapshots: " + Number(b.recorder.totalSnapshots).toLocaleString() + " · latest ", liveSuffix: " ago", liveEmpty: "Snapshots: " + Number(b.recorder.totalSnapshots).toLocaleString() + " · latest none" }, textContent: "Snapshots: " + Number(b.recorder.totalSnapshots).toLocaleString() + " · latest " + (b.recorder.latestSnapshotAt ? age(b.recorder.latestSnapshotAt) + " ago" : "none") }),
       "Migrations: " + b.recorder.realMigrations + " · Tracking: " + b.recorder.activelyTracking + " · GK Pass: " + b.recorder.gatekeeperQualified,
       "24h On-Chain: " + b.recorder.swaps24h + " swaps / " + b.recorder.candles24h + " candles · Gaps: " + b.recorder.warningGaps24h + "W / " + b.recorder.criticalGaps24h + "C",
     ]),
     botCard("bot2-vet (Standard)", b.vet.status, b.vet.role, [
-      "Heartbeat: " + (b.vet.ageSec != null ? b.vet.ageSec + "s ago" : "offline"),
+      el("span", { dataset: { liveTs: b.vet.lastSeenAt || "", livePrefix: "Heartbeat: ", liveSuffix: " ago", liveEmpty: "Heartbeat: offline" }, textContent: "Heartbeat: " + (b.vet.lastSeenAt ? age(b.vet.lastSeenAt) + " ago" : "offline") }),
       "24h Audits: " + b.vet.audits24h.total + " (" + b.vet.audits24h.passed + " pass / " + b.vet.audits24h.rejected + " rej)",
       "Standard trades in cohort: " + b.vet.standardTradesInCohort,
     ]),
     botCard("bot4-snipe (Snipe)", b.snipe.status, b.snipe.role, [
-      "Heartbeat: " + (b.snipe.ageSec != null ? b.snipe.ageSec + "s ago" : "offline"),
+      el("span", { dataset: { liveTs: b.snipe.lastSeenAt || "", livePrefix: "Heartbeat: ", liveSuffix: " ago", liveEmpty: "Heartbeat: offline" }, textContent: "Heartbeat: " + (b.snipe.lastSeenAt ? age(b.snipe.lastSeenAt) + " ago" : "offline") }),
       "24h Audits: " + b.snipe.audits24h.total + " (" + b.snipe.audits24h.passed + " pass / " + b.snipe.audits24h.rejected + " rej)",
       "Snipe trades in cohort: " + b.snipe.snipeTradesInCohort,
     ]),
     botCard("bot3-exec", b.exec.status, b.exec.role, [
-      "Heartbeat: " + (b.exec.ageSec != null ? b.exec.ageSec + "s ago" : "offline") + " · Fills: " + b.exec.totalFillsRecorded,
+      el("span", { dataset: { liveTs: b.exec.lastSeenAt || "", livePrefix: "Heartbeat: ", liveSuffix: " ago · Fills: " + b.exec.totalFillsRecorded, liveEmpty: "Heartbeat: offline · Fills: " + b.exec.totalFillsRecorded }, textContent: "Heartbeat: " + (b.exec.lastSeenAt ? age(b.exec.lastSeenAt) + " ago" : "offline") + " · Fills: " + b.exec.totalFillsRecorded }),
       riskLine,
     ]),
     botCard("shield-trainer", b.shieldTrainer.totalRuns > 0 ? "online" : "stale", b.shieldTrainer.role, [
@@ -415,7 +444,9 @@ function renderPositions(d) {
       el("div", { class: "row" },
         el("span", { class: "sym", textContent: `#${p.id} ${p.symbol} [${p.sleeveBucket}]` }),
         el("span", { class: "big " + cls(p.gainPct), textContent: sign(p.gainPct) })),
-      el("div", { class: "meta", textContent: `${p.strategy} · ${p.mode.toUpperCase()} · ${p.entrySol} SOL · held ${age(p.openedAt)}` }),
+      el("div", { class: "meta" },
+        `${p.strategy} · ${p.mode.toUpperCase()} · ${p.entrySol} SOL · held `,
+        el("span", { dataset: { liveTs: p.openedAt }, textContent: age(p.openedAt) })),
       el("div", { class: "meta", textContent: `Entry ${px(p.entryPriceUsd)} → Now ${px(p.lastPriceUsd)} · Peak ${sign(p.peakPct)} · Liq ${usd(p.lastLiquidityUsd)} · Rem ${p.remainingPct}% ${flags}` }),
       el("div", { class: "bar" }, el("i", { style: "width:" + Math.max(0, Math.min(100, p.remainingPct)) + "%" })),
       actionRow);
@@ -621,13 +652,14 @@ function renderLogs(d) {
 
 function render(d) {
   lastData = d;
+  lastFrameAt = Date.now();
   $("authGate").classList.add("hidden");
   $("app").classList.remove("hidden");
   $("modeBadge").textContent = d.mode.toUpperCase();
   $("modeBadge").className = "pill " + (d.mode === "live" ? "fail" : "online");
   $("authBadge").textContent = d.authMode === "tma" ? "TELEGRAM" : "BROWSER READ-ONLY";
   $("lockBtn").classList.toggle("hidden", d.authMode !== "browser");
-  $("updated").textContent = "Updated " + new Date(d.ts).toLocaleTimeString() + " · refreshes every 5s";
+  tickLiveClocks();
 
   const sel = $("cohort");
   if (sel.dataset.sig !== d.cohorts.join("|")) {
@@ -647,13 +679,31 @@ function render(d) {
   renderLogs(d);
 }
 
+function tickLiveClocks() {
+  if (lastData) {
+    const lagSec = Math.max(0, Math.round((Date.now() - lastFrameAt) / 1000));
+    const statusWord = streamPaused ? "Paused" : "Live stream";
+    $("updated").textContent =
+      "Clock " + new Date().toLocaleTimeString() + " · " + statusWord + " (frame " + lagSec + "s ago)";
+  }
+  for (const node of document.querySelectorAll("[data-live-ts]")) {
+    const ts = node.dataset.liveTs;
+    if (!ts) {
+      if (node.dataset.liveEmpty) node.textContent = node.dataset.liveEmpty;
+      continue;
+    }
+    node.textContent = (node.dataset.livePrefix || "") + age(ts) + (node.dataset.liveSuffix || "");
+  }
+}
+
 async function load() {
   const authHeader = getAuthHeader();
   if (!authHeader) {
     $("app").classList.add("hidden");
     $("authGate").classList.remove("hidden");
     $("updated").textContent = "Authentication required";
-    return;
+    setLiveStatus("offline", "LOCKED");
+    return false;
   }
   try {
     const q = selectedCohort ? "?cohort=" + encodeURIComponent(selectedCohort) : "";
@@ -663,17 +713,103 @@ async function load() {
       $("app").classList.add("hidden");
       $("authGate").classList.remove("hidden");
       $("authError").textContent = "Invalid or missing token. Open via /dash in Telegram or check DASHBOARD_TOKEN.";
-      return;
+      setLiveStatus("offline", "LOCKED");
+      return false;
     }
     if (!r.ok) throw new Error("Server error " + r.status);
     render(await r.json());
+    return true;
   } catch (e) {
     $("updated").replaceChildren(el("span", { class: "err", textContent: e.message }));
+    return false;
   }
 }
 
-load();
-setInterval(load, 5000);
+function scheduleReconnect(delayMs = 2000) {
+  if (streamPaused || reconnectTimer) return;
+  setLiveStatus("offline", "RECONNECTING");
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectStream();
+  }, delayMs);
+}
+
+function restartStream() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (streamAbort) { streamAbort.abort(); streamAbort = null; }
+  if (!streamPaused) void connectStream();
+}
+
+async function connectStream() {
+  if (streamPaused) return;
+  const authHeader = getAuthHeader();
+  if (!authHeader) {
+    $("app").classList.add("hidden");
+    $("authGate").classList.remove("hidden");
+    $("updated").textContent = "Authentication required";
+    setLiveStatus("offline", "LOCKED");
+    return;
+  }
+
+  if (streamAbort) streamAbort.abort();
+  streamAbort = new AbortController();
+  setLiveStatus("stale", "CONNECTING");
+
+  try {
+    const q = selectedCohort ? "?cohort=" + encodeURIComponent(selectedCohort) : "";
+    const r = await fetch("/api/stream" + q, {
+      headers: { Authorization: authHeader, Accept: "text/event-stream" },
+      signal: streamAbort.signal,
+    });
+    if (r.status === 401) {
+      sessionStorage.removeItem("dash_token");
+      $("app").classList.add("hidden");
+      $("authGate").classList.remove("hidden");
+      $("authError").textContent = "Invalid or missing token. Open via /dash in Telegram or check DASHBOARD_TOKEN.";
+      setLiveStatus("offline", "LOCKED");
+      return;
+    }
+    if (!r.ok || !r.body) {
+      throw new Error("Stream HTTP " + r.status);
+    }
+
+    setLiveStatus("live", "LIVE");
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+
+    while (!streamPaused) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let sep;
+      while ((sep = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        if (!block || block.startsWith(":")) continue;
+        let evt = "message";
+        const dataLines = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) evt = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (evt === "snapshot" && dataLines.length > 0) {
+          try {
+            render(JSON.parse(dataLines.join("\n")));
+          } catch {}
+        }
+      }
+    }
+    if (!streamPaused) scheduleReconnect(1500);
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    await load();
+    scheduleReconnect(2500);
+  }
+}
+
+setInterval(tickLiveClocks, 1000);
+void connectStream();
 </script>
 </body>
 </html>
