@@ -3,128 +3,296 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Trading OS</title>
+<title>Trading OS — Observability</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root {
-    --bg: var(--tg-theme-bg-color, #fff);
-    --fg: var(--tg-theme-text-color, #111);
-    --hint: var(--tg-theme-hint-color, #6b7280);
-    --card: var(--tg-theme-secondary-bg-color, #f3f4f6);
-    --up: #16a34a; --down: #dc2626;
+    --bg: var(--tg-theme-bg-color, #0b1120);
+    --fg: var(--tg-theme-text-color, #e2e8f0);
+    --hint: var(--tg-theme-hint-color, #94a3b8);
+    --card: var(--tg-theme-secondary-bg-color, #131c31);
+    --border: rgba(148, 163, 184, 0.16);
+    --accent: var(--tg-theme-button-color, #3b82f6);
+    --accentFg: var(--tg-theme-button-text-color, #ffffff);
+    --up: #10b981;
+    --down: #f43f5e;
+    --warn: #f59e0b;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: var(--tg-theme-bg-color, #f8fafc);
+      --fg: var(--tg-theme-text-color, #0f172a);
+      --hint: var(--tg-theme-hint-color, #64748b);
+      --card: var(--tg-theme-secondary-bg-color, #ffffff);
+      --border: rgba(15, 23, 42, 0.1);
+    }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 12px 16px 32px; background: var(--bg); color: var(--fg);
-         font: 15px/1.4 -apple-system, system-ui, sans-serif; }
-  h1 { font-size: 18px; margin: 4px 0 2px; }
-  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--hint); margin: 20px 0 8px; }
+  body {
+    margin: 0 auto; max-width: 1120px; padding: 14px 16px 40px;
+    background: var(--bg); color: var(--fg);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+  h1 { font-size: 19px; margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--hint); margin: 22px 0 8px; }
   .sub { color: var(--hint); font-size: 12px; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .stat, .pos { background: var(--card); border-radius: 12px; padding: 10px 12px; }
-  .stat b { display: block; font-size: 18px; }
-  .stat span { color: var(--hint); font-size: 12px; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  select, input[type="password"] {
+    padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px;
+    background: var(--card); color: var(--fg); font: inherit;
+  }
+  .nav { display: flex; gap: 6px; margin: 14px 0 8px; flex-wrap: wrap; }
+  .nav button, .tabs button {
+    padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--card); color: var(--fg); font: inherit; font-weight: 600; cursor: pointer;
+  }
+  .nav button.on, .tabs button.on { background: var(--accent); color: var(--accentFg); border-color: transparent; }
+  .tabs { display: flex; gap: 6px; margin: 10px 0; }
+  .tabs button { flex: 1; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+  .card, .stat, .pos {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px;
+  }
   .pos { margin-bottom: 8px; }
+  .stat b { display: block; font-size: 17px; margin-bottom: 2px; }
+  .stat span { color: var(--hint); font-size: 12px; }
   .row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
   .sym { font-weight: 600; }
-  .big { font-size: 20px; font-weight: 700; }
-  .meta { color: var(--hint); font-size: 12px; margin-top: 4px; }
+  .big { font-size: 18px; font-weight: 700; }
+  .meta { color: var(--hint); font-size: 12px; margin-top: 4px; word-break: break-word; }
+  .pill {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(148,163,184,.18); color: var(--fg);
+  }
+  .pill.online, .pill.pass { background: rgba(16,185,129,.18); color: var(--up); }
+  .pill.stale, .pill.warn { background: rgba(245,158,11,.18); color: var(--warn); }
+  .pill.offline, .pill.fail { background: rgba(244,63,94,.18); color: var(--down); }
+  .up { color: var(--up); } .down { color: var(--down); } .warnTxt { color: var(--warn); }
   .bar { height: 4px; border-radius: 2px; background: rgba(127,127,127,.25); margin-top: 8px; overflow: hidden; }
   .bar > i { display: block; height: 100%; background: var(--up); }
-  .up { color: var(--up); } .down { color: var(--down); }
-  .tabs { display: flex; gap: 6px; margin: 14px 0 6px; }
-  .tabs button { flex: 1; padding: 8px; border: 0; border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; font-weight: 600; }
-  .tabs button.on { background: var(--tg-theme-button-color, #2563eb); color: var(--tg-theme-button-text-color, #fff); }
-  select { width: 100%; margin-top: 12px; padding: 8px 10px; border: 0; border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; }
-  .warn { color: var(--down); }
-  .note { color: var(--hint); font-size: 12px; margin: 4px 0 0; }
-  .empty, .err { color: var(--hint); padding: 16px 0; text-align: center; }
-  .err { color: var(--down); }
   .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-  .btn { padding: 5px 10px; border: 0; border-radius: 8px; background: rgba(127,127,127,.18); color: var(--fg); font: 12px/1.2 inherit; font-weight: 600; cursor: pointer; }
-  .btn.primary { background: var(--tg-theme-button-color, #2563eb); color: var(--tg-theme-button-text-color, #fff); }
-  .btn.danger { background: rgba(220,38,38,.16); color: var(--down); }
-  .toast { font-size: 12px; color: var(--up); margin-top: 4px; min-height: 16px; }
+  .btn {
+    padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
+    background: rgba(127,127,127,.14); color: var(--fg); font: 12px/1.2 inherit; font-weight: 600; cursor: pointer;
+  }
+  .btn.primary { background: var(--accent); color: var(--accentFg); border-color: transparent; }
+  .btn.danger { background: rgba(244,63,94,.16); color: var(--down); border-color: transparent; }
+  .tableWrap { overflow-x: auto; background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+  th { color: var(--hint); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child td { border-bottom: 0; }
+  td.wrap { white-space: normal; min-width: 180px; }
+  .toast { font-size: 12px; color: var(--up); margin-top: 6px; min-height: 16px; }
+  .err { color: var(--down); }
+  .empty { color: var(--hint); padding: 14px 0; text-align: center; }
+  .authBox { max-width: 420px; margin: 40px auto; }
+  .hidden { display: none; }
 </style>
 </head>
 <body>
-  <h1>Trading OS <span id="mode" class="sub"></span></h1>
-  <div class="sub" id="updated">Loading…</div>
-  <div class="toast" id="toast"></div>
-
-  <select id="cohort" aria-label="Cohort"></select>
-  <div class="note" id="cohortNote"></div>
-
-  <div class="tabs" id="tabs">
-    <button data-arm="managed" class="on">Managed</button>
-    <button data-arm="control">Control</button>
+  <div class="topbar">
+    <div>
+      <h1>Trading OS <span id="modeBadge" class="pill">…</span> <span id="authBadge" class="pill">…</span></h1>
+      <div class="sub" id="updated">Loading…</div>
+    </div>
+    <div class="controls">
+      <select id="cohort" aria-label="Cohort"></select>
+      <button id="lockBtn" class="btn hidden">Lock</button>
+    </div>
   </div>
-  <div class="note" id="note"></div>
+  <div class="toast" id="toast"></div>
+  <div class="meta" id="cohortNote"></div>
 
-  <h2>Portfolio</h2>
-  <div class="grid" id="stats"></div>
+  <div id="authGate" class="card authBox hidden">
+    <h1 style="margin-bottom:6px">Dashboard Access</h1>
+    <div class="meta">Open from Telegram <code>/dash</code>, or enter your <code>DASHBOARD_TOKEN</code> for read-only browser access.</div>
+    <div class="actions" style="margin-top:12px">
+      <input id="tokenInput" type="password" placeholder="DASHBOARD_TOKEN" style="flex:1">
+      <button id="tokenSubmit" class="btn primary">Unlock</button>
+    </div>
+    <div class="meta err" id="authError" style="margin-top:8px"></div>
+  </div>
 
-  <h2 id="openTitle">Open positions</h2>
-  <div id="open"></div>
+  <div id="app" class="hidden">
+    <div class="nav" id="mainNav">
+      <button data-view="overview" class="on">Overview</button>
+      <button data-view="positions">Positions &amp; PnL</button>
+      <button data-view="predictions">Predictions &amp; Shield</button>
+      <button data-view="logs">Logs &amp; Fills</button>
+    </div>
 
-  <h2 id="ordersTitle">Open limit orders</h2>
-  <div id="orders"></div>
+    <section id="view-overview">
+      <h2>Bot Roles &amp; Health</h2>
+      <div class="grid2" id="botsGrid"></div>
 
-  <h2 id="watchTitle">Watchlist</h2>
-  <div id="watchlist"></div>
+      <h2>Snipe vs. Standard Setup Comparison</h2>
+      <div class="tableWrap" id="sleeveTable"></div>
 
-  <h2>Quick settings</h2>
-  <div id="settingsBox"></div>
+      <h2>Portfolio Summary (Managed vs. Control)</h2>
+      <div class="grid" id="overviewStats"></div>
+    </section>
 
-  <h2>Recently closed</h2>
-  <div id="recent"></div>
+    <section id="view-positions" class="hidden">
+      <div class="tabs" id="armTabs">
+        <button data-arm="managed" class="on">Managed</button>
+        <button data-arm="control">Control</button>
+      </div>
+      <div class="meta" id="armNote"></div>
+
+      <h2>Portfolio</h2>
+      <div class="grid" id="stats"></div>
+
+      <h2 id="openTitle">Open positions</h2>
+      <div id="open"></div>
+
+      <h2>Trade Journal &amp; Exit Attribution (30d in Cohort)</h2>
+      <div class="grid2" id="journalBox"></div>
+
+      <h2 id="ordersTitle">Open limit orders</h2>
+      <div id="orders"></div>
+
+      <h2 id="watchTitle">Watchlist</h2>
+      <div id="watchlist"></div>
+
+      <h2>Quick settings</h2>
+      <div id="settingsBox"></div>
+
+      <h2>Recently closed</h2>
+      <div id="recent"></div>
+    </section>
+
+    <section id="view-predictions" class="hidden">
+      <h2>Shield Overview &amp; Active Champion</h2>
+      <div class="grid" id="predStats"></div>
+
+      <h2>Model Evolution &amp; Weight Deltas</h2>
+      <div class="tableWrap" id="modelsTable"></div>
+
+      <h2>Recent Shield Predictions (Pre-Entry &amp; Mid-Trade)</h2>
+      <div class="tableWrap" id="predsTable"></div>
+
+      <h2>Gatekeeper Counterfactual Flags (7d) &amp; Recent Audits</h2>
+      <div class="grid2" id="gkBox"></div>
+    </section>
+
+    <section id="view-logs" class="hidden">
+      <h2>Paper Fills &amp; Latency / Slippage Telemetry</h2>
+      <div class="tableWrap" id="fillsTable"></div>
+
+      <h2>Position Lifecycle Changes</h2>
+      <div class="tableWrap" id="eventsTable"></div>
+
+      <h2>Risk Engine Events &amp; Collector Gaps</h2>
+      <div class="grid2" id="riskGapBox"></div>
+    </section>
+  </div>
 
 <script>
 const tg = window.Telegram && Telegram.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
 
 const $ = (id) => document.getElementById(id);
-const sign = (n) => (n >= 0 ? "+" : "") + n.toFixed(1) + "%";
+const sign = (n) => (n >= 0 ? "+" : "") + Number(n).toFixed(1) + "%";
+const signSol = (n) => (n >= 0 ? "+" : "") + Number(n).toFixed(4) + " SOL";
 const cls = (n) => (n >= 0 ? "up" : "down");
-const usd = (v) => v >= 1e6 ? "$" + (v/1e6).toFixed(2) + "M" : v >= 1e3 ? "$" + (v/1e3).toFixed(1) + "k" : "$" + v.toFixed(0);
+const usd = (v) => v == null ? "–" : v >= 1e6 ? "$" + (v/1e6).toFixed(2) + "M" : v >= 1e3 ? "$" + (v/1e3).toFixed(1) + "k" : "$" + Number(v).toFixed(0);
+const px = (v) => !v ? "–" : v >= 1 ? "$" + Number(v).toFixed(3) : "$" + Number(v).toPrecision(4);
+const pct = (v) => v == null ? "–" : Number(v).toFixed(1) + "%";
+const shortMint = (m) => m && m.length > 10 ? m.slice(0, 4) + "…" + m.slice(-4) : (m || "–");
 const age = (iso) => {
-  const m = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000));
-  return m < 60 ? m + "m" : Math.floor(m / 60) + "h " + (m % 60) + "m";
+  if (!iso) return "never";
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (s < 60) return s + "s";
+  const m = Math.round(s / 60);
+  if (m < 60) return m + "m";
+  return Math.floor(m / 60) + "h " + (m % 60) + "m";
 };
+const tsShort = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "–";
 
 function el(tag, props = {}, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
-    if (k === "class") e.className = v; else e[k] = v;   // textContent only; never innerHTML
+    if (k === "class") e.className = v; else e[k] = v;
   }
-  for (const k of kids) if (k) e.append(k);
+  for (const k of kids) if (k !== null && k !== undefined && k !== false) e.append(k);
   return e;
 }
 
+function makeTable(headers, rows) {
+  if (!rows.length) return el("div", { class: "empty", textContent: "No records yet" });
+  const thead = el("thead", {}, el("tr", {}, ...headers.map((h) => el("th", { textContent: h }))));
+  const tbody = el("tbody", {}, ...rows.map((cells) =>
+    el("tr", {}, ...cells.map((c) => (c instanceof Node ? c : el("td", { textContent: String(c) }))))
+  ));
+  return el("table", {}, thead, tbody);
+}
+
 const NOTES = {
-  managed: "5-layer managed exits: -15% hard stop, trailing stop, take-profits, 6h max hold.",
-  control: "Experiment baseline: NO stops, NO take-profits, fixed 6h time exit. Large losses here are expected by design.",
+  managed: "Managed trades (Standard conservative + Snipe + Manual): stops, partial TPs, and Predictive Shield active.",
+  control: "Control baseline (exp-002-protocol-6h): fixed 6h time exit with zero stops.",
 };
+
+let currentView = "overview";
 let currentArm = "managed";
 let lastData = null;
-let selectedCohort = null; // null = server default (active cohort)
+let selectedCohort = null;
+
+// Support ?token=... in browser URL once, then strip from URL bar and store in sessionStorage.
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.get("token")) {
+  sessionStorage.setItem("dash_token", urlParams.get("token"));
+  urlParams.delete("token");
+  const cleanUrl = window.location.pathname + (urlParams.toString() ? "?" + urlParams.toString() : "");
+  window.history.replaceState({}, "", cleanUrl);
+}
+
+function getAuthHeader() {
+  if (tg && tg.initData) return "tma " + tg.initData;
+  const tok = sessionStorage.getItem("dash_token") || "";
+  return tok ? "Bearer " + tok : "";
+}
+
+$("tokenSubmit").addEventListener("click", () => {
+  const tok = $("tokenInput").value.trim();
+  if (!tok) return;
+  sessionStorage.setItem("dash_token", tok);
+  $("authError").textContent = "";
+  load();
+});
+$("tokenInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("tokenSubmit").click();
+});
+$("lockBtn").addEventListener("click", () => {
+  sessionStorage.removeItem("dash_token");
+  location.reload();
+});
+
 $("cohort").addEventListener("change", (e) => { selectedCohort = e.target.value; load(); });
-$("tabs").addEventListener("click", (e) => {
+$("mainNav").addEventListener("click", (e) => {
+  const v = e.target.dataset && e.target.dataset.view;
+  if (!v) return;
+  currentView = v;
+  for (const b of $("mainNav").children) b.classList.toggle("on", b.dataset.view === v);
+  for (const sec of ["overview", "positions", "predictions", "logs"]) {
+    $("view-" + sec).classList.toggle("hidden", sec !== v);
+  }
+});
+$("armTabs").addEventListener("click", (e) => {
   const arm = e.target.dataset && e.target.dataset.arm;
   if (!arm) return;
   currentArm = arm;
-  for (const b of $("tabs").children) b.classList.toggle("on", b.dataset.arm === arm);
+  for (const b of $("armTabs").children) b.classList.toggle("on", b.dataset.arm === arm);
   if (lastData) render(lastData);
 });
 
 async function postAction(payload) {
   try {
-    const initData = tg ? tg.initData : "";
     const r = await fetch("/api/action", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "tma " + initData,
-      },
+      headers: { "Content-Type": "application/json", Authorization: getAuthHeader() },
       body: JSON.stringify(payload),
     });
     const res = await r.json();
@@ -138,61 +306,143 @@ async function postAction(payload) {
   }
 }
 
-function render(d) {
-  lastData = d;
-  $("mode").textContent = "· " + d.mode.toUpperCase();
-  $("updated").textContent = "Updated " + new Date(d.ts).toLocaleTimeString() + " · refreshes every 5s";
-  $("note").textContent = NOTES[currentArm];
+const stat = (label, value, c = "") =>
+  el("div", { class: "stat" }, el("b", { class: c, textContent: value }), el("span", { textContent: label }));
 
-  // Rebuild options only when the list changes, so an open dropdown isn't reset by the 5s refresh.
-  const sel = $("cohort");
-  if (sel.dataset.sig !== d.cohorts.join("|")) {
-    sel.replaceChildren(...d.cohorts.map((c) => el("option", { value: c, textContent: "Cohort: " + c })));
-    sel.dataset.sig = d.cohorts.join("|");
-  }
-  sel.value = d.cohort;
-  const legacy = d.cohort.startsWith("v0");
-  $("cohortNote").className = "note" + (legacy ? " warn" : "");
-  $("cohortNote").textContent = legacy
-    ? "Pre-fix data: overnight sleep over-holds and wake-time/Dex pricing. Exit and PnL results here are not valid for judging the strategy."
-    : "";
+function renderOverview(d) {
+  const b = d.bots;
+  const botCard = (name, status, role, lines) =>
+    el("div", { class: "card" },
+      el("div", { class: "row" },
+        el("span", { class: "sym", textContent: name }),
+        el("span", { class: "pill " + status, textContent: status.toUpperCase() })),
+      el("div", { class: "meta", textContent: role }),
+      ...lines.map((l) => el("div", { class: "meta", textContent: l })));
+
+  const rs = b.exec.riskState;
+  const riskLine = rs
+    ? (rs.kill_switch_active ? "KILL SWITCH ACTIVE" : rs.halted_until ? "HALTED until " + tsShort(rs.halted_until) : "Risk OK") +
+      " · Peak " + Number(rs.peak_equity_sol).toFixed(2) + " SOL"
+    : "No risk_state row yet";
+
+  $("botsGrid").replaceChildren(
+    botCard("bot1-recorder", b.recorder.status, b.recorder.role, [
+      "Snapshots: " + Number(b.recorder.totalSnapshots).toLocaleString() + " · latest " + (b.recorder.snapshotAgeSec != null ? b.recorder.snapshotAgeSec + "s ago" : "none"),
+      "Migrations: " + b.recorder.realMigrations + " · Tracking: " + b.recorder.activelyTracking + " · GK Pass: " + b.recorder.gatekeeperQualified,
+      "24h On-Chain: " + b.recorder.swaps24h + " swaps / " + b.recorder.candles24h + " candles · Gaps: " + b.recorder.warningGaps24h + "W / " + b.recorder.criticalGaps24h + "C",
+    ]),
+    botCard("bot2-vet (Standard)", b.vet.status, b.vet.role, [
+      "Heartbeat: " + (b.vet.ageSec != null ? b.vet.ageSec + "s ago" : "offline"),
+      "24h Audits: " + b.vet.audits24h.total + " (" + b.vet.audits24h.passed + " pass / " + b.vet.audits24h.rejected + " rej)",
+      "Standard trades in cohort: " + b.vet.standardTradesInCohort,
+    ]),
+    botCard("bot4-snipe (Snipe)", b.snipe.status, b.snipe.role, [
+      "Heartbeat: " + (b.snipe.ageSec != null ? b.snipe.ageSec + "s ago" : "offline"),
+      "24h Audits: " + b.snipe.audits24h.total + " (" + b.snipe.audits24h.passed + " pass / " + b.snipe.audits24h.rejected + " rej)",
+      "Snipe trades in cohort: " + b.snipe.snipeTradesInCohort,
+    ]),
+    botCard("bot3-exec", b.exec.status, b.exec.role, [
+      "Heartbeat: " + (b.exec.ageSec != null ? b.exec.ageSec + "s ago" : "offline") + " · Fills: " + b.exec.totalFillsRecorded,
+      riskLine,
+    ]),
+    botCard("shield-trainer", b.shieldTrainer.totalRuns > 0 ? "online" : "stale", b.shieldTrainer.role, [
+      "Champion: " + b.shieldTrainer.activeChampion,
+      "Runs: " + b.shieldTrainer.totalRuns + " · Predictions: " + b.shieldTrainer.predictionsLogged.total + " (" + b.shieldTrainer.predictionsLogged.last_24h + " in 24h)",
+    ]),
+    botCard("bot-tg (Gateway)", b.gateway.status, b.gateway.role, [
+      "24h Manual Audits: " + b.gateway.manualAudits24h.total + " · Orders: " + b.gateway.openOrders + " · Watchlist: " + b.gateway.watchlistCount,
+    ])
+  );
+
+  const sleeveRows = (d.sleeveComparison || []).map((s) => [
+    el("td", { class: "sym", textContent: s.label }),
+    `${s.openCount} / ${s.closedCount}`,
+    s.winRatePct != null ? `${s.winRatePct}% (${s.wins}W/${s.losses}L)` : "–",
+    el("td", { class: cls(s.netPnlSol), textContent: signSol(s.netPnlSol) }),
+    s.avgNetPct != null ? el("td", { class: cls(s.avgNetPct), textContent: sign(s.avgNetPct) }) : "–",
+    s.profitFactor != null ? (s.profitFactor >= 999 ? "∞" : s.profitFactor.toFixed(2)) : "–",
+    s.avgHoldMin != null ? s.avgHoldMin + "m" : "–",
+    s.avgJupImpactPct != null ? `${s.avgJupImpactPct}% / ${s.avgCpImpactPct ?? "–"}%` : "–",
+    s.avgDrift5sPct != null ? s.avgDrift5sPct + "%" : "–",
+    el("td", { class: "wrap", textContent: (s.topExits || []).map((x) => `${x.reason}:${x.count}`).join(", ") || "–" }),
+  ]);
+  $("sleeveTable").replaceChildren(makeTable(
+    ["Sleeve", "Open/Closed", "Win Rate", "Net PnL", "Avg %", "PF", "Avg Hold", "Jup / CP Imp", "5s Drift", "Top Exits"],
+    sleeveRows
+  ));
+
+  const m = d.arms.managed.summary;
+  const c = d.arms.control.summary;
+  $("overviewStats").replaceChildren(
+    stat("Managed Open / Slots", `${m.openCount} / ${d.maxConcurrent}`),
+    stat("Managed Net Realized", signSol(m.realizedPnlSol), cls(m.realizedPnlSol)),
+    stat("Managed 24h PnL", signSol(m.dailyRealizedPnlSol), cls(m.dailyRealizedPnlSol)),
+    stat("Control 6h Realized", signSol(c.realizedPnlSol), cls(c.realizedPnlSol)),
+    stat("Predictions (24h / All)", `${d.predictions.counts.last_24h} / ${d.predictions.counts.total}`),
+    stat("Snapshots Recorded", Number(d.bots.recorder.totalSnapshots).toLocaleString())
+  );
+}
+
+function renderPositions(d) {
+  $("armNote").textContent = NOTES[currentArm];
   const a = d.arms[currentArm];
-  const openList = a.open;
-  const recentList = a.recent;
-
   const s = a.summary;
   const winRate = s.closedCount ? (s.winCount / s.closedCount * 100).toFixed(0) + "%" : "–";
-  const stat = (label, value, c = "") => el("div", { class: "stat" }, el("b", { class: c, textContent: value }), el("span", { textContent: label }));
+
   $("stats").replaceChildren(
     stat("Open", s.openCount + " / " + d.maxConcurrent),
     stat("Deployed", s.totalDeployedSol.toFixed(3) + " SOL"),
-    stat("Realized PnL", (s.realizedPnlSol >= 0 ? "+" : "") + s.realizedPnlSol.toFixed(4) + " SOL", cls(s.realizedPnlSol)),
-    stat("24h PnL", (s.dailyRealizedPnlSol >= 0 ? "+" : "") + s.dailyRealizedPnlSol.toFixed(4) + " SOL", cls(s.dailyRealizedPnlSol)),
+    stat("Realized PnL", signSol(s.realizedPnlSol), cls(s.realizedPnlSol)),
+    stat("24h PnL", signSol(s.dailyRealizedPnlSol), cls(s.dailyRealizedPnlSol)),
     stat("Win rate", winRate + " (" + s.winCount + "W/" + s.lossCount + "L)"),
-    stat("Closed", String(s.closedCount)),
+    stat("Closed", String(s.closedCount))
   );
 
-  $("openTitle").textContent = "Open positions (" + openList.length + ")";
-  $("open").replaceChildren(...(openList.length ? openList.map((p) => {
-    const flags = [p.tp1Taken ? "TP1 ✅" : "", p.tp2Taken ? "TP2 ✅" : ""].filter(Boolean).join(" ");
+  const canAct = d.authMode === "tma";
+  $("openTitle").textContent = "Open positions (" + a.open.length + ")";
+  $("open").replaceChildren(...(a.open.length ? a.open.map((p) => {
+    const flags = [p.tp1Taken ? "TP1✅" : "", p.tp2Taken ? "TP2✅" : ""].filter(Boolean).join(" ");
     const actionRow = currentArm === "control"
       ? el("div", { class: "meta", textContent: "🔒 Control arm locked (PROTOCOL.md 6h hold)" })
-      : el("div", { class: "actions" },
-          el("button", { class: "btn", textContent: "Sell 25%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 25 }) }),
-          el("button", { class: "btn", textContent: "Sell 50%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 50 }) }),
-          el("button", { class: "btn danger", textContent: "Sell 100%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 100 }) }));
+      : !canAct
+        ? el("div", { class: "meta", textContent: "Read-only browser mode (open via /dash in Telegram to trade)" })
+        : el("div", { class: "actions" },
+            el("button", { class: "btn", textContent: "Sell 25%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 25 }) }),
+            el("button", { class: "btn", textContent: "Sell 50%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 50 }) }),
+            el("button", { class: "btn danger", textContent: "Sell 100%", onclick: () => postAction({ action: "sell", positionId: p.id, sellPct: 100 }) }));
 
     return el("div", { class: "pos" },
       el("div", { class: "row" },
-        el("span", { class: "sym", textContent: "#" + p.id + " " + p.symbol }),
+        el("span", { class: "sym", textContent: `#${p.id} ${p.symbol} [${p.sleeveBucket}]` }),
         el("span", { class: "big " + cls(p.gainPct), textContent: sign(p.gainPct) })),
-      el("div", { class: "meta", textContent:
-        p.strategy + " · " + p.mode.toUpperCase() + " · " + p.entrySol + " SOL · held " + age(p.openedAt) }),
-      el("div", { class: "meta", textContent:
-        "Peak " + sign(p.peakPct) + " · Liq " + usd(p.lastLiquidityUsd) + " · Rem " + p.remainingPct + "% " + flags }),
+      el("div", { class: "meta", textContent: `${p.strategy} · ${p.mode.toUpperCase()} · ${p.entrySol} SOL · held ${age(p.openedAt)}` }),
+      el("div", { class: "meta", textContent: `Entry ${px(p.entryPriceUsd)} → Now ${px(p.lastPriceUsd)} · Peak ${sign(p.peakPct)} · Liq ${usd(p.lastLiquidityUsd)} · Rem ${p.remainingPct}% ${flags}` }),
       el("div", { class: "bar" }, el("i", { style: "width:" + Math.max(0, Math.min(100, p.remainingPct)) + "%" })),
       actionRow);
   }) : [el("div", { class: "empty", textContent: "No open positions" })]));
+
+  const j = d.journal;
+  const stratRows = (j.byStrategy || []).map((x) => [
+    el("td", { class: "sym", textContent: x.strategy }),
+    `${x.wins}/${x.trades} (${x.winRatePct.toFixed(0)}%)`,
+    el("td", { class: cls(x.pnlSol), textContent: signSol(x.pnlSol) }),
+  ]);
+  const exitRows = (j.byExitReason || []).map((x) => [
+    el("td", { class: "sym", textContent: x.reason }),
+    `${x.trades}x`,
+    el("td", { class: cls(x.pnlSol), textContent: signSol(x.pnlSol) }),
+    el("td", { class: cls(x.avgPnlPct), textContent: sign(x.avgPnlPct) }),
+  ]);
+  $("journalBox").replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "sym", textContent: "By Strategy" }),
+      el("div", { class: "meta", textContent: (j.observations || []).join(" · ") || "No closed trades" }),
+      el("div", { style: "margin-top:8px" }, makeTable(["Strategy", "Wins", "PnL"], stratRows))),
+    el("div", { class: "card" },
+      el("div", { class: "sym", textContent: "By Exit Reason" }),
+      el("div", { class: "meta", textContent: j.totalTrades ? `PF ${j.profitFactor == null ? "–" : !isFinite(j.profitFactor) ? "∞" : j.profitFactor.toFixed(2)} · Avg Hold ${j.avgHoldMin.toFixed(0)}m` : "–" }),
+      el("div", { style: "margin-top:8px" }, makeTable(["Exit", "Count", "PnL", "Avg %"], exitRows)))
+  );
 
   const orders = d.orders || [];
   $("ordersTitle").textContent = "Open limit orders (" + orders.length + ")";
@@ -200,9 +450,9 @@ function render(d) {
     el("div", { class: "pos" },
       el("div", { class: "row" },
         el("span", { class: "sym", textContent: "#" + o.id + " " + o.orderType + " · " + o.symbol }),
-        el("span", { textContent: "$" + Number(o.targetPriceUsd).toPrecision(4) })),
-      el("div", { class: "actions" },
-        el("button", { class: "btn danger", textContent: "Cancel Order", onclick: () => postAction({ action: "cancel_order", orderId: o.id }) })))
+        el("span", { textContent: px(o.targetPriceUsd) })),
+      canAct ? el("div", { class: "actions" },
+        el("button", { class: "btn danger", textContent: "Cancel Order", onclick: () => postAction({ action: "cancel_order", orderId: o.id }) })) : null)
   ) : [el("div", { class: "empty", textContent: "No open limit orders" })]));
 
   const wl = d.watchlist || [];
@@ -211,9 +461,9 @@ function render(d) {
     el("div", { class: "pos" },
       el("div", { class: "row" },
         el("span", { class: "sym", textContent: w.symbol }),
-        el("span", { class: "meta", textContent: "Added @ $" + Number(w.addedPriceUsd).toPrecision(4) })),
-      el("div", { class: "actions" },
-        el("button", { class: "btn danger", textContent: "Unwatch", onclick: () => postAction({ action: "unwatch", mint: w.mintAddress }) })))
+        el("span", { class: "meta", textContent: "Added @ " + px(w.addedPriceUsd) })),
+      canAct ? el("div", { class: "actions" },
+        el("button", { class: "btn danger", textContent: "Unwatch", onclick: () => postAction({ action: "unwatch", mint: w.mintAddress }) })) : null)
   ) : [el("div", { class: "empty", textContent: "Watchlist empty" })]));
 
   const cfg = d.settings;
@@ -221,7 +471,7 @@ function render(d) {
     ? el("div", { class: "pos" },
         el("div", { class: "meta", textContent:
           "Slippage: " + (cfg.slippageBps / 100).toFixed(2) + "% · Tip: " + cfg.jitoTipSol + " SOL · Auto-Buy: " + (cfg.autoBuyEnabled ? "ON (" + cfg.autoBuySol + " SOL)" : "OFF") }),
-        el("div", { class: "actions" },
+        canAct ? el("div", { class: "actions" },
           el("button", {
             class: "btn " + (cfg.autoBuyEnabled ? "primary" : ""),
             textContent: cfg.autoBuyEnabled ? "Auto-Buy: ON" : "Auto-Buy: OFF",
@@ -229,31 +479,199 @@ function render(d) {
           }),
           el("button", { class: "btn", textContent: "Slip 1%", onclick: () => postAction({ action: "update_settings", settings: { slippageBps: 100 } }) }),
           el("button", { class: "btn", textContent: "Slip 2%", onclick: () => postAction({ action: "update_settings", settings: { slippageBps: 200 } }) }),
-          el("button", { class: "btn", textContent: "Slip Max", onclick: () => postAction({ action: "update_settings", settings: { slippageBps: d.maxSlippageBps || 250 } }) })))
+          el("button", { class: "btn", textContent: "Slip Max", onclick: () => postAction({ action: "update_settings", settings: { slippageBps: d.maxSlippageBps || 250 } }) })) : null)
     : el("div", { class: "empty", textContent: "Settings unavailable" }));
 
-  $("recent").replaceChildren(...(recentList.length ? recentList.map((r) => {
-    const pnl = r.net_pnl_pct;
+  $("recent").replaceChildren(...(a.recent.length ? a.recent.map((r) => {
+    const p = r.net_pnl_pct;
     return el("div", { class: "pos" },
       el("div", { class: "row" },
         el("span", { class: "sym", textContent: "#" + r.id + " " + (r.symbol || "?") }),
-        el("span", { class: pnl == null ? "" : cls(pnl), textContent: pnl == null ? "–" : sign(pnl) })),
-      el("div", { class: "meta", textContent: (r.exit_reason || "closed") + " · " + r.strategy + " · " + r.entry_sol + " SOL" }));
+        el("span", { class: p == null ? "" : cls(p), textContent: p == null ? "–" : sign(p) })),
+      el("div", { class: "meta", textContent: (r.exit_reason || "closed") + " · " + r.strategy + " · " + r.entry_sol + " SOL · held " + age(r.opened_at) }));
   }) : [el("div", { class: "empty", textContent: "None yet" })]));
 }
 
+function renderPredictions(d) {
+  const p = d.predictions;
+  $("predStats").replaceChildren(
+    stat("Active Champion", p.activeChampion),
+    stat("Total Predictions", String(p.counts.total)),
+    stat("Last 24h", String(p.counts.last_24h)),
+    stat("Pre-Entry / Mid-Trade", `${p.counts.pre_entry} / ${p.counts.mid_trade}`),
+    stat("Model Runs", String(p.models.length))
+  );
+
+  const modelRows = (p.models || []).map((m) => {
+    const rugAuc = m.metrics?.is_rug?.oos_auc;
+    const dumpAuc = m.metrics?.is_dump_5m?.oos_auc;
+    const winAuc = m.metrics?.is_winner_2x?.oos_auc;
+    const dAuc = m.deltas?.avg_oos_auc_delta;
+    return [
+      el("td", { class: "sym", textContent: m.model_version }),
+      el("td", {}, el("span", { class: "pill " + (m.status === "champion" ? "online" : "stale"), textContent: m.status })),
+      `${m.train_samples} / ${m.oos_samples}`,
+      rugAuc != null ? rugAuc.toFixed(3) : "–",
+      dumpAuc != null ? dumpAuc.toFixed(3) : "–",
+      winAuc != null ? winAuc.toFixed(3) : "–",
+      dAuc != null ? el("td", { class: cls(dAuc), textContent: (dAuc >= 0 ? "+" : "") + dAuc.toFixed(4) }) : "–",
+      m.cadence_hours != null ? m.cadence_hours + "h" : "–",
+      age(m.trained_at) + " ago",
+    ];
+  });
+  $("modelsTable").replaceChildren(makeTable(
+    ["Version", "Status", "Train / OOS", "Rug AUC", "Dump AUC", "Win2x AUC", "ΔAUC", "Cadence", "Trained"],
+    modelRows
+  ));
+
+  const predRows = (p.recent || []).map((r) => [
+    tsShort(r.scored_at),
+    el("td", { class: "sym", textContent: (r.symbol || shortMint(r.mint_address)) }),
+    r.context,
+    el("td", { class: r.p_rug >= 0.78 ? "down" : "", textContent: (r.p_rug * 100).toFixed(1) + "%" }),
+    el("td", { class: r.p_dump_5m >= 0.85 ? "warnTxt" : "", textContent: (r.p_dump_5m * 100).toFixed(1) + "%" }),
+    el("td", { class: r.p_winner_2x >= 0.4 ? "up" : "", textContent: (r.p_winner_2x * 100).toFixed(1) + "%" }),
+    r.model_version,
+  ]);
+  $("predsTable").replaceChildren(makeTable(
+    ["Time", "Token", "Context", "p(Rug)", "p(Dump5m)", "p(Win2x)", "Model"],
+    predRows
+  ));
+
+  const flagRows = (d.gatekeeper.topFlags || []).map((f) => [
+    el("td", { class: "sym", textContent: f.flag }),
+    String(f.cnt),
+    String(f.failed_cnt),
+  ]);
+  const auditRows = (d.gatekeeper.recentAudits || []).map((a) => [
+    tsShort(a.audited_at),
+    el("td", { class: "sym", textContent: a.symbol || shortMint(a.mint_address) }),
+    a.source,
+    el("td", {}, el("span", { class: "pill " + (a.passed ? "pass" : "fail"), textContent: a.passed ? "PASS" : "REJECT" })),
+    usd(a.liquidity_usd_at_audit),
+    el("td", { class: "wrap", textContent: [...(a.failure_flags || []), ...(a.warning_flags || [])].join(", ") || "clean" }),
+  ]);
+  $("gkBox").replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "sym", textContent: "Top Gatekeeper Flags (7d)" }),
+      el("div", { style: "margin-top:8px" }, makeTable(["Flag", "Hits", "Blocked"], flagRows))),
+    el("div", { class: "card" },
+      el("div", { class: "sym", textContent: "Recent Gatekeeper Audits" }),
+      el("div", { class: "tableWrap", style: "margin-top:8px" }, makeTable(["Time", "Token", "Source", "Result", "Liq", "Flags"], auditRows)))
+  );
+}
+
+function renderLogs(d) {
+  const l = d.logs;
+  const fillRows = (l.paperFills || []).map((f) => [
+    tsShort(f.trigger_at),
+    f.side,
+    f.strategy,
+    shortMint(f.mint_address),
+    Number(f.sol_amount).toFixed(4),
+    f.jupiter_quoted_impact_pct != null ? f.jupiter_quoted_impact_pct.toFixed(2) + "%" : "–",
+    f.cp_modeled_impact_pct != null ? f.cp_modeled_impact_pct.toFixed(2) + "%" : "–",
+    f.latency_drift_5s_pct != null ? f.latency_drift_5s_pct.toFixed(2) + "%" : "–",
+    el("td", {}, el("span", { class: "pill " + (f.fill_ok ? "pass" : "fail"), textContent: f.fill_ok ? "OK" : "ABORT" })),
+    el("td", { class: "wrap", textContent: f.notes || "–" }),
+  ]);
+  $("fillsTable").replaceChildren(makeTable(
+    ["Time", "Side", "Strategy", "Mint", "SOL", "Jup Imp", "CP Imp", "5s Drift", "Status", "Notes"],
+    fillRows
+  ));
+
+  const eventRows = (l.positionEvents || []).map((e) => [
+    tsShort(e.event_at),
+    "#" + e.position_id + " " + (e.symbol || "?"),
+    e.strategy || "–",
+    el("td", { class: "sym", textContent: e.event_type }),
+    e.sold_pct + "%",
+    px(e.price_usd),
+    usd(e.liquidity_usd),
+    Number(e.sol_value).toFixed(4) + " SOL",
+    el("td", { class: "wrap", textContent: e.reason }),
+  ]);
+  $("eventsTable").replaceChildren(makeTable(
+    ["Time", "Position", "Strategy", "Event", "Sold", "Price", "Liq", "SOL", "Reason"],
+    eventRows
+  ));
+
+  const riskRows = (l.riskEvents || []).map((r) => [
+    tsShort(r.created_at),
+    r.mode,
+    el("td", { class: "sym", textContent: r.event_type }),
+    r.sleeve || "–",
+    el("td", { class: "wrap", textContent: JSON.stringify(r.details) }),
+  ]);
+  const gapRows = (l.collectorGaps || []).map((g) => [
+    tsShort(g.gap_start),
+    g.source,
+    el("td", {}, el("span", { class: "pill " + (g.severity === "critical" ? "fail" : "warn"), textContent: g.severity })),
+    g.gap_end ? age(g.gap_start) : "open",
+  ]);
+  $("riskGapBox").replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "sym", textContent: "Risk Engine Events" }),
+      el("div", { class: "tableWrap", style: "margin-top:8px" }, makeTable(["Time", "Mode", "Event", "Sleeve", "Details"], riskRows))),
+    el("div", { class: "card" },
+      el("div", { class: "sym", textContent: "Collector Gaps" }),
+      el("div", { class: "tableWrap", style: "margin-top:8px" }, makeTable(["Start", "Source", "Severity", "Duration"], gapRows)))
+  );
+}
+
+function render(d) {
+  lastData = d;
+  $("authGate").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  $("modeBadge").textContent = d.mode.toUpperCase();
+  $("modeBadge").className = "pill " + (d.mode === "live" ? "fail" : "online");
+  $("authBadge").textContent = d.authMode === "tma" ? "TELEGRAM" : "BROWSER READ-ONLY";
+  $("lockBtn").classList.toggle("hidden", d.authMode !== "browser");
+  $("updated").textContent = "Updated " + new Date(d.ts).toLocaleTimeString() + " · refreshes every 5s";
+
+  const sel = $("cohort");
+  if (sel.dataset.sig !== d.cohorts.join("|")) {
+    sel.replaceChildren(...d.cohorts.map((c) => el("option", { value: c, textContent: "Cohort: " + c })));
+    sel.dataset.sig = d.cohorts.join("|");
+  }
+  sel.value = d.cohort;
+  const legacy = d.cohort.startsWith("v0");
+  $("cohortNote").className = "meta" + (legacy ? " err" : "");
+  $("cohortNote").textContent = legacy
+    ? "Pre-fix cohort: overnight sleep over-holds & Dex pricing. Do not use for strategy validation."
+    : "";
+
+  renderOverview(d);
+  renderPositions(d);
+  renderPredictions(d);
+  renderLogs(d);
+}
+
 async function load() {
+  const authHeader = getAuthHeader();
+  if (!authHeader) {
+    $("app").classList.add("hidden");
+    $("authGate").classList.remove("hidden");
+    $("updated").textContent = "Authentication required";
+    return;
+  }
   try {
-    const initData = tg ? tg.initData : "";
     const q = selectedCohort ? "?cohort=" + encodeURIComponent(selectedCohort) : "";
-    const r = await fetch("/api/dashboard" + q, { headers: { Authorization: "tma " + initData } });
-    if (r.status === 401) throw new Error("Not authorised. Open this from your Telegram bot (/dash).");
+    const r = await fetch("/api/dashboard" + q, { headers: { Authorization: authHeader } });
+    if (r.status === 401) {
+      sessionStorage.removeItem("dash_token");
+      $("app").classList.add("hidden");
+      $("authGate").classList.remove("hidden");
+      $("authError").textContent = "Invalid or missing token. Open via /dash in Telegram or check DASHBOARD_TOKEN.";
+      return;
+    }
     if (!r.ok) throw new Error("Server error " + r.status);
     render(await r.json());
   } catch (e) {
     $("updated").replaceChildren(el("span", { class: "err", textContent: e.message }));
   }
 }
+
 load();
 setInterval(load, 5000);
 </script>

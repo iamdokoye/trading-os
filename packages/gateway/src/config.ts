@@ -44,6 +44,7 @@ export const config = {
   dashboardHost: process.env.DASHBOARD_HOST || "127.0.0.1",
   dashboardPort: Number(process.env.DASHBOARD_PORT || "8787"),
   dashboardUrl: (process.env.DASHBOARD_URL || "").replace(/\/+$/, ""),
+  dashboardToken: process.env.DASHBOARD_TOKEN || "",
 
   // Jito & Execution (STRICTLY defaults to 'paper' per docs/RULES.md Stage 4)
   executionMode: (process.env.EXECUTION_MODE === "live" ? "live" : "paper") as "paper" | "live",

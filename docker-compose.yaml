@@ -44,6 +44,7 @@ x-gateway-env: &gateway-env
   DASHBOARD_HOST: "0.0.0.0"
   DASHBOARD_PORT: ${DASHBOARD_PORT:-8787}
   DASHBOARD_URL: ${DASHBOARD_URL:-}
+  DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
   JITO_BLOCK_ENGINE_URL: ${JITO_BLOCK_ENGINE_URL:-https://mainnet.block-engine.jito.wtf/api/v1/bundles}
   JITO_TIP_SOL: ${JITO_TIP_SOL:-0.001}
   JUPITER_QUOTE_API: ${JUPITER_QUOTE_API:-https://lite-api.jup.ag/swap/v1/quote}

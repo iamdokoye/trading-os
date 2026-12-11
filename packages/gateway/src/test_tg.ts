@@ -5,6 +5,12 @@ import type { BotSettings, DbTokenHistory } from "./db.js";
 import type { OpenPositionState } from "./exit_analyzer.js";
 import type { GatekeeperReport } from "./gatekeeper.js";
 import type { ResolvedToken } from "./parser.js";
+import {
+  authenticateDashboardRequest,
+  classifySleeveBucket,
+  computeSleeveComparison,
+  verifyBearerToken,
+} from "./dashboard.js";
 import { buildTokenKeyboard, formatTokenCard, socialLinks } from "./tg/card.js";
 import { renderPriceChartPng } from "./tg/chart.js";
 import { formatJournalHtml, summarizeClosedTrades } from "./journal.js";
@@ -276,6 +282,42 @@ async function main(): Promise<void> {
     assert.equal(findHtmlError(html), null);
     assert.ok(html.includes("WIN&lt;1&gt;"));
     assert.ok(html.includes("Good risk discipline."));
+  });
+
+  console.log("dashboard auth + sleeve comparison");
+  await t("verifyBearerToken and authenticateDashboardRequest fail closed", () => {
+    assert.equal(verifyBearerToken("secret123", "secret123"), true);
+    assert.equal(verifyBearerToken("wrong", "secret123"), false);
+    assert.equal(verifyBearerToken("", ""), false);
+    assert.equal(authenticateDashboardRequest("Bearer secret123", "bot", "secret123").ok, true);
+    assert.equal(authenticateDashboardRequest("Bearer secret123", "bot", "").ok, false);
+    assert.equal(authenticateDashboardRequest("", "bot", "secret123").ok, false);
+  });
+  await t("computeSleeveComparison separates snipe, standard, control, and manual", () => {
+    assert.equal(classifySleeveBucket("snipe_migration"), "snipe");
+    assert.equal(classifySleeveBucket("exp-002-managed-5layer"), "standard");
+    assert.equal(classifySleeveBucket("exp-002-protocol-6h"), "control");
+    assert.equal(classifySleeveBucket("manual_tg"), "manual");
+
+    const now = Date.now();
+    const rows = computeSleeveComparison(
+      [
+        { status: "closed", strategy: "snipe_migration", entrySol: 0.08, realizedSol: 0.12, remainingPct: 0, entryPriceUsd: 1, lastPriceUsd: 1.5, openedAt: new Date(now - 600_000), closedAt: new Date(now), exitReason: "PARTIAL_TP" },
+        { status: "closed", strategy: "exp-002-managed-5layer", entrySol: 0.10, realizedSol: 0.08, remainingPct: 0, entryPriceUsd: 1, lastPriceUsd: 0.8, openedAt: new Date(now - 1_200_000), closedAt: new Date(now), exitReason: "HARD_STOP" },
+      ],
+      [
+        { bucket: "snipe", fills: 2, okFills: 2, avgJupImpactPct: 1.5, avgCpImpactPct: 0.1, avgDrift5sPct: 0.4 },
+      ]
+    );
+    const snipe = rows.find((r) => r.bucket === "snipe")!;
+    const std = rows.find((r) => r.bucket === "standard")!;
+    assert.equal(snipe.closedCount, 1);
+    assert.equal(snipe.winRatePct, 100);
+    assert.equal(snipe.netPnlSol, 0.04);
+    assert.equal(snipe.avgJupImpactPct, 1.5);
+    assert.equal(std.closedCount, 1);
+    assert.equal(std.winRatePct, 0);
+    assert.equal(std.netPnlSol, -0.02);
   });
 
   console.log("telegram HTML validity");
