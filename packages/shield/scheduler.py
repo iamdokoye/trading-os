@@ -13,6 +13,7 @@ import signal
 
 import redis.asyncio as aioredis
 
+from packages.recorder.db import ensure_schema, get_db_pool
 from .trainer import DB_URL, train_and_evaluate
 
 logging.basicConfig(
@@ -60,6 +61,12 @@ async def main() -> None:
             pass
 
     logger.info("Starting Shield trainer scheduler (interval=%ss)...", INTERVAL_SECONDS)
+    try:
+        pool = await get_db_pool()
+        await ensure_schema(pool)
+        await pool.close()
+    except Exception as exc:
+        logger.warning("Schema check skipped: %s", exc)
     while not stop_event.is_set():
         try:
             await run_once()

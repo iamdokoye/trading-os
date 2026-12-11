@@ -7,6 +7,7 @@ COPY packages/recorder/requirements.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY packages/ packages/
+COPY infra/schema.sql /app/infra/schema.sql
 
 RUN useradd --create-home recorder && chown -R recorder /app
 USER recorder

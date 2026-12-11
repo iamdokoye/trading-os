@@ -13,6 +13,7 @@ import { config } from "./config.js";
 import {
   closeConnections,
   dbPool,
+  ensureSchema,
   getRecentSymbolCollisionCount,
   hasPositionForMint,
   publishAlert,
@@ -352,6 +353,7 @@ async function main(): Promise<void> {
   console.log(
     `[bot-2] Starting Vetting & EXP-002 Ranker Worker (scan=${config.vetScanMs / 1000}s, minLiq=$${config.minLiquidityUsd})...`
   );
+  await ensureSchema();
   const stopSignal = { stopped: false };
 
   const shutdown = async () => {

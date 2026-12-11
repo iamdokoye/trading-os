@@ -1,8 +1,14 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { Redis } from "ioredis";
 import { config } from "./config.js";
 import type { ResolvedToken } from "./parser.js";
 import type { LiveMarketTick, OpenPositionState } from "./exit_analyzer.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SCHEMA_SQL_PATH = path.resolve(__dirname, "../../../infra/schema.sql");
 
 const { Pool } = pg;
 
@@ -19,6 +25,29 @@ export const redis = new Redis(config.redisUrl, {
 redis.on("error", (err) => {
   console.warn("[redis] connection warning:", err.message);
 });
+
+/**
+ * Idempotently applies infra/schema.sql under a Postgres advisory lock so fresh
+ * or upgraded deployments (e.g. Coolify without bind-mounted init.sql) always have all tables.
+ */
+export async function ensureSchema(): Promise<void> {
+  if (!fs.existsSync(SCHEMA_SQL_PATH)) {
+    console.warn(`[db] Schema file not found at ${SCHEMA_SQL_PATH}; skipping auto-migration.`);
+    return;
+  }
+  const ddl = fs.readFileSync(SCHEMA_SQL_PATH, "utf8");
+  const client = await dbPool.connect();
+  try {
+    await client.query("SELECT pg_advisory_lock(73014)");
+    try {
+      await client.query(ddl);
+    } finally {
+      await client.query("SELECT pg_advisory_unlock(73014)").catch(() => {});
+    }
+  } finally {
+    client.release();
+  }
+}
 
 export interface DbTokenHistory {
   isTracked: boolean;

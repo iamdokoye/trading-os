@@ -9,6 +9,7 @@ import {
   closeConnections,
   createLimitOrder,
   dbPool,
+  ensureSchema,
   getBotSettings,
   getClosedTrades,
   getClosedTradesSince,
@@ -1850,6 +1851,7 @@ function startHeartbeatWatchdog(): void {
 
 async function start(): Promise<void> {
   console.log(`[gateway] Starting Trading OS Telegram Gateway (mode=${config.executionMode}, minLiq=$${config.minLiquidityUsd})...`);
+  await ensureSchema();
   if (config.telegramAllowedChatIds.size === 0) {
     console.warn(
       "[gateway] TELEGRAM_ALLOWED_CHAT_IDS is empty: the bot is LOCKED and only answers /start with your chat ID. Add it to .env and restart."

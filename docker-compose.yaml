@@ -84,7 +84,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tradingos_password}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./infra/schema.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-trading_os}"]
       interval: 5s

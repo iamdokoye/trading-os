@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import httpx
 import redis.asyncio as aioredis
 from .config import config
-from .db import get_db_pool, register_migration
+from .db import get_db_pool, ensure_schema, register_migration
 from .gt_collector import GeckoTerminalClient, GeckoTerminalCollector, TokenBucket
 from .heartbeat import HeartbeatMonitor
 from .migration_listener import MigrationListener
@@ -75,6 +75,7 @@ async def main() -> None:
     logger.info("Redis URL: %s", config.redis_url)
 
     db_pool = await get_db_pool()
+    await ensure_schema(db_pool)
 
     redis_client = None
     try:

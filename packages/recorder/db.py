@@ -6,6 +6,7 @@ import logging
 import math
 import re
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from typing import Any
 import asyncpg
 from .config import config
@@ -22,6 +23,22 @@ def is_valid_solana_address(addr: str | None) -> bool:
 
 async def get_db_pool() -> asyncpg.Pool:
     return await asyncpg.create_pool(dsn=config.database_url, min_size=2, max_size=10)
+
+
+async def ensure_schema(pool: asyncpg.Pool) -> None:
+    """Idempotently apply infra/schema.sql under a Postgres advisory lock."""
+    schema_path = Path(__file__).resolve().parents[2] / "infra" / "schema.sql"
+    if not schema_path.exists():
+        logger.warning("Schema file not found at %s; skipping auto-migration.", schema_path)
+        return
+    ddl = schema_path.read_text(encoding="utf-8")
+    async with pool.acquire() as conn:
+        await conn.execute("SELECT pg_advisory_lock(73014)")
+        try:
+            await conn.execute(ddl)
+            logger.info("Verified PostgreSQL schema (%s).", schema_path.name)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(73014)")
 
 
 async def register_migration(

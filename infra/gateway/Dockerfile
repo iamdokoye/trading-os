@@ -30,6 +30,7 @@ COPY --from=builder /app/packages/gateway /app/packages/gateway
 # Predictive Shield champion model is read at ../shield/models/champion.json
 COPY packages/shield/models /app/packages/shield/models
 COPY packages/shield/models /app/packages/shield/models-seed
+COPY infra/schema.sql /app/infra/schema.sql
 
 RUN useradd --create-home gateway && chown -R gateway /app
 USER gateway

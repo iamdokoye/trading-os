@@ -19,6 +19,7 @@ import {
   closeConnections,
   createLimitOrder,
   dbPool,
+  ensureSchema,
   getBotSettings,
   getOpenLimitOrders,
   getOpenPositions,
@@ -1347,6 +1348,7 @@ async function main(): Promise<void> {
   console.log(
     `[bot-3] Starting Execution & Dual-Track Smart Exit Watcher (mode=${config.executionMode}, poll=${config.watcherPollMs / 1000}s, maxTokens=${config.maxConcurrentPositions})...`
   );
+  await ensureSchema();
   const stopSignal = { stopped: false };
 
   const shutdown = async () => {

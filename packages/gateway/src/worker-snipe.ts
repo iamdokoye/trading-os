@@ -16,7 +16,7 @@
  */
 import { Redis } from "ioredis";
 import { config } from "./config.js";
-import { closeConnections, dbPool, getRecentSymbolCollisionCount, recordGatekeeperAudit, redis } from "./db.js";
+import { closeConnections, dbPool, ensureSchema, getRecentSymbolCollisionCount, recordGatekeeperAudit, redis } from "./db.js";
 import { resolveToken, type ResolvedToken } from "./parser.js";
 import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
 import { buildShieldFeaturesFromToken, scoreWithShield } from "./shield.js";
@@ -187,6 +187,7 @@ async function subscribeFastEvents(stopSignal: { stopped: boolean }): Promise<vo
 
 async function main(): Promise<void> {
   console.log(`[bot-4:snipe] Starting Aggressive Snipe Worker (mode=${config.executionMode})...`);
+  await ensureSchema();
   const stopSignal = { stopped: false };
   const shutdown = async () => {
     stopSignal.stopped = true;
