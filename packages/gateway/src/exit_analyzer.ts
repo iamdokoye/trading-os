@@ -112,11 +112,11 @@ export function evaluateExitDecision(
     // Tight 12% trailing stop from peak, floored at +40% (+60% for snipes) above entry
     activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.88, pos.entryPriceUsd * (isSnipe ? 1.6 : 1.4));
   } else if (pos.tp1Taken || peakGainPct >= tp1TargetPct) {
-    // 15% trailing stop from peak, floored strictly at breakeven (0%)
-    activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.85, pos.entryPriceUsd * 1.0);
-  } else if (peakGainPct >= 15) {
-    // Ratchet stop up to -5% once position proves +15% momentum
-    activeStopPriceUsd = Math.max(activeStopPriceUsd, pos.entryPriceUsd * 0.95);
+    // 15% trailing stop from peak, floored at +2% above entry (covers exit tip/fee)
+    activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.85, pos.entryPriceUsd * 1.02);
+  } else if (peakGainPct >= 20) {
+    // Ratchet stop up to true breakeven (+2% to cover exit fee/tip) once position proves +20% momentum
+    activeStopPriceUsd = Math.max(activeStopPriceUsd, pos.entryPriceUsd * 1.02);
   }
 
   const base = {
@@ -237,7 +237,7 @@ export function evaluateExitDecision(
 
   // ── LAYER 4: DYNAMIC TRAILING STOP / HARD STOP FLOOR ──
   if (tick.priceUsd <= activeStopPriceUsd) {
-    const isTrailing = pos.tp1Taken || peakGainPct >= 15;
+    const isTrailing = pos.tp1Taken || peakGainPct >= 20;
     return {
       ...base,
       action: isTrailing ? "TRAIL_STOP" : "HARD_STOP",

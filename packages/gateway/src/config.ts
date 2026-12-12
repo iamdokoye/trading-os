@@ -38,7 +38,7 @@ export const config = {
   telegramAllowedChatIds: allowedChatIds,
 
   // Experiment cohort stamped on every new position. Bump (e.g. v2) whenever exit/pricing logic changes.
-  cohort: process.env.COHORT || "v1",
+  cohort: process.env.COHORT || "v2",
 
   // Mini app dashboard (Telegram requires a public HTTPS URL, e.g. a Cloudflare/ngrok tunnel locally)
   dashboardHost: process.env.DASHBOARD_HOST || "127.0.0.1",
@@ -58,9 +58,12 @@ export const config = {
 
   // Non-Negotiable Risk & Gatekeeper Thresholds (docs/RULES.md §2 & calibrated EXP-002)
   minLiquidityUsd: Number(process.env.MIN_LIQUIDITY_USD || "12000"),
-  minPoolAgeMinutes: Number(process.env.MIN_POOL_AGE_MINUTES || "15"),
+  minPoolAgeMinutes: Number(process.env.MIN_POOL_AGE_MINUTES || "10"),
   maxTop10ConcentrationPct: Number(process.env.MAX_TOP10_CONCENTRATION_PCT || "30"),
   maxSlippageBps: Number(process.env.MAX_SLIPPAGE_BPS || "250"), // 2.5% hard cap
+  maxRoundTripLossPct: Number(process.env.MAX_ROUND_TRIP_LOSS_PCT || "6.0"), // max Jupiter buy->sell spread/tax
+  maxToken2022FeeBps: Number(process.env.MAX_TOKEN2022_FEE_BPS || "100"), // 1% max Token-2022 transfer fee
+  maxQueueDropPct: Number(process.env.MAX_QUEUE_DROP_PCT || "8"), // abort if price fell this much while queued
   maxTradeSol: Number(process.env.MAX_TRADE_SOL || "0.5"),
   maxConcurrentPositions: Number(process.env.MAX_CONCURRENT_POSITIONS || "4"), // RULES.md §2
   defaultAutoTradeSol: Number(process.env.DEFAULT_AUTO_TRADE_SOL || "0.1"),

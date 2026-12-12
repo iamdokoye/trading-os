@@ -118,10 +118,68 @@ export function extractTokenTextSignals(
   };
 }
 
+export type HistoryShieldFeatures = Pick<
+  ShieldFeatures,
+  "liq_change_5m_pct" | "liq_drawdown_peak_pct" | "price_drawdown_peak_pct"
+>;
+
+export interface HistoryBar {
+  at: Date;
+  priceUsd: number;
+  liquidityUsd: number;
+}
+
+/**
+ * The three history features, computed from 1-minute snapshot bars (oldest first) the same way
+ * `trainer.py` computes them. Returns null when the newest bar is too old to describe the market now.
+ */
+export function computeHistoryFeatures(bars: HistoryBar[], now: Date = new Date()): HistoryShieldFeatures | null {
+  const cur = bars[bars.length - 1];
+  if (!cur || now.getTime() - cur.at.getTime() > 180_000) return null;
+
+  const back = cur.at.getTime() - 5 * 60_000;
+  let prev = bars[0];
+  for (let i = bars.length - 1; i >= 0; i--) {
+    if (bars[i].at.getTime() <= back) {
+      if (cur.at.getTime() - bars[i].at.getTime() <= 720_000) prev = bars[i];
+      break;
+    }
+  }
+
+  const peakPrice = Math.max(...bars.map((b) => b.priceUsd));
+  const peakLiq = Math.max(...bars.map((b) => b.liquidityUsd));
+  return {
+    liq_change_5m_pct:
+      prev.liquidityUsd > 0 ? ((cur.liquidityUsd - prev.liquidityUsd) / prev.liquidityUsd) * 100 : 0,
+    liq_drawdown_peak_pct: peakLiq > 0 ? ((peakLiq - cur.liquidityUsd) / peakLiq) * 100 : 0,
+    price_drawdown_peak_pct: peakPrice > 0 ? ((peakPrice - cur.priceUsd) / peakPrice) * 100 : 0,
+  };
+}
+
+/** Loads recorded snapshots for a mint. Null (features stay 0) when the recorder has no fresh data. */
+export async function loadHistoryShieldFeatures(mint: string): Promise<HistoryShieldFeatures | null> {
+  try {
+    const res = await dbPool.query<{ at: Date; price: number; liq: number }>(
+      `SELECT DISTINCT ON (date_bin('1 minute', snapshot_at, '2020-01-01'::timestamptz))
+              date_bin('1 minute', snapshot_at, '2020-01-01'::timestamptz) AS at,
+              price_usd::float AS price, liquidity_usd::float AS liq
+       FROM token_snapshots
+       WHERE mint_address = $1 AND price_usd > 0
+       ORDER BY date_bin('1 minute', snapshot_at, '2020-01-01'::timestamptz), snapshot_at DESC`,
+      [mint]
+    );
+    return computeHistoryFeatures(res.rows.map((r) => ({ at: r.at, priceUsd: r.price, liquidityUsd: r.liq })));
+  } catch (err) {
+    console.warn(`[shield] history lookup failed for ${mint}:`, (err as Error).message);
+    return null;
+  }
+}
+
 export function buildShieldFeaturesFromToken(
   token: ResolvedToken,
   report?: GatekeeperReport,
-  copycatTickerCount = 0
+  copycatTickerCount = 0,
+  history: HistoryShieldFeatures | null = null
 ): ShieldFeatures {
   const liq = Math.max(1, token.liquidityUsd);
   const fdv = Math.max(0, token.fdvUsd || 0);
@@ -139,10 +197,10 @@ export function buildShieldFeaturesFromToken(
   return {
     log_liq_usd: Math.log1p(Math.max(0, token.liquidityUsd)),
     liq_to_fdv_ratio: fdv > 0 ? Math.min(2, liq / fdv) : 0,
-    liq_change_5m_pct: 0,
-    liq_drawdown_peak_pct: 0,
+    liq_change_5m_pct: history?.liq_change_5m_pct ?? 0,
+    liq_drawdown_peak_pct: history?.liq_drawdown_peak_pct ?? 0,
     ret_5m_pct: pair?.priceChange?.m5 ?? 0,
-    price_drawdown_peak_pct: 0,
+    price_drawdown_peak_pct: history?.price_drawdown_peak_pct ?? 0,
     vol_1h_to_liq_ratio: Math.min(50, vol1h / liq),
     vol_5m_to_liq_ratio: Math.min(20, vol5m / liq),
     buys_sells_imbalance: (buys - sells) / (buys + sells + 1),

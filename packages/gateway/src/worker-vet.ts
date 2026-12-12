@@ -24,7 +24,12 @@ import {
 import { resolveToken } from "./parser.js";
 import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
 import { scanExp001Confluence, scanExp003Breakouts } from "./strategies_conservative.js";
-import { buildShieldFeaturesFromToken, recordShieldPrediction, scoreWithShield } from "./shield.js";
+import {
+  buildShieldFeaturesFromToken,
+  loadHistoryShieldFeatures,
+  recordShieldPrediction,
+  scoreWithShield,
+} from "./shield.js";
 
 interface SnapshotRow {
   mint_address: string;
@@ -191,10 +196,13 @@ async function scanExp002Candidates(): Promise<void> {
 
     scanned++;
     const { bars, peakPrice } = buildClosed5mBars(rows, now);
-    if (bars.length < 6 || peakPrice <= 0) continue;
+    // Require >= 16 closed 5m bars so RSI(14) uses full 14-period lookback (not 5-bar whipsaws)
+    if (bars.length < 16 || peakPrice <= 0) continue;
 
     const latest = bars[bars.length - 1];
+    const prevBar = bars[bars.length - 2];
     if (latest.liquidity < config.minLiquidityUsd) continue;
+    if (latest.volume5m < 500) continue; // skip dead dust pools
 
     // Condition 1 & 2: Drawdown 40% to 70% below highest post-migration price
     const drawdownPct = ((peakPrice - latest.close) / peakPrice) * 100;
@@ -204,12 +212,12 @@ async function scanExp002Candidates(): Promise<void> {
     const maxVol5m = Math.max(...bars.map((b) => b.volume5m));
     if (maxVol5m > 0 && latest.volume5m > maxVol5m * 0.5) continue;
 
-    // Condition 4: Momentum recovery — RSI crosses from <= 35 to > 35 on latest closed 5m bar
+    // Condition 4: Momentum recovery — RSI(14) crosses from <= 35 to > 35 on a rising close
     const closes = bars.map((b) => b.close);
     const rsi = computeRsi(closes, 14);
     const prevRsi = rsi[rsi.length - 2];
     const currRsi = rsi[rsi.length - 1];
-    const rsiRecovery = currRsi > 35 && prevRsi <= 35;
+    const rsiRecovery = currRsi > 35 && prevRsi <= 35 && latest.close > prevBar.close;
 
     if (!rsiRecovery) continue;
 
@@ -224,7 +232,7 @@ async function scanExp002Candidates(): Promise<void> {
       continue;
     }
 
-    const audit = await auditToken(resolved);
+    const audit = await auditToken(resolved, { requireHoneypotVerified: true });
     const gkFlags = extractGatekeeperFlags(audit);
     void recordGatekeeperAudit({
       mintAddress: resolved.mint,
@@ -259,22 +267,27 @@ async function scanExp002Candidates(): Promise<void> {
       continue;
     }
 
-    // Predictive Shield filter on managed track (protocol track still logged cleanly)
-    // EXP-002 is an A/B experiment: the shield is observe-only here (logged, never blocks) so both arms
-    // enter on identical signals. The record also supplies real static features for mid-trade scoring.
+    // Predictive Shield pre-entry filter on EXP-002: gates BOTH arms upstream so A/B stays matched
+    // while blocking high-rug/spoof tokens (set EXP002_SHIELD_OBSERVE_ONLY=true to revert to observe-only).
     const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
-    const shieldFeatures = buildShieldFeaturesFromToken(resolved, audit, copycatCount);
-    const shield = scoreWithShield(shieldFeatures);
+    const history = await loadHistoryShieldFeatures(mint);
+    const shieldFeatures = buildShieldFeaturesFromToken(resolved, audit, copycatCount, history);
+    const shield = scoreWithShield(shieldFeatures, {
+      maxRugProb: 0.65,
+      emergencyDumpProb: 0.85,
+    });
     void recordShieldPrediction({
       mintAddress: resolved.mint,
       context: "pre_entry",
       score: shield,
       features: shieldFeatures,
     });
-    if (shield.blockEntry) {
+    if (shield.blockEntry && process.env.EXP002_SHIELD_OBSERVE_ONLY !== "true") {
       console.log(
-        `[bot-2] Shield would flag ${resolved.symbol} (pRug=${(shield.pRug * 100).toFixed(1)}%, observe-only): ${shield.reasons.join(", ")}`
+        `[bot-2] Shield blocked ${resolved.symbol} (pRug=${(shield.pRug * 100).toFixed(1)}%): ${shield.reasons.join(", ")}`
       );
+      cooldownUntil.set(mint, now + 15 * 60 * 1000);
+      continue;
     }
 
     signalsTriggered++;

@@ -30,12 +30,12 @@ x-common-env: &common-env
   YELLOWSTONE_API_KEY: ${YELLOWSTONE_API_KEY:-}
   GRPC_ADDRESSES: ${GRPC_ADDRESSES:-}
   MIN_LIQUIDITY_USD: ${MIN_LIQUIDITY_USD:-12000}
-  MIN_POOL_AGE_MINUTES: ${MIN_POOL_AGE_MINUTES:-15}
+  MIN_POOL_AGE_MINUTES: ${MIN_POOL_AGE_MINUTES:-10}
   MAX_TOP10_CONCENTRATION_PCT: ${MAX_TOP10_CONCENTRATION_PCT:-30}
 
 x-gateway-env: &gateway-env
   <<: *common-env
-  COHORT: ${COHORT:-v1}
+  COHORT: ${COHORT:-v2}
   EXECUTION_MODE: ${EXECUTION_MODE:-paper}
   BURNER_PRIVATE_KEY: ${BURNER_PRIVATE_KEY:-}
   WALLET_ADDRESS: ${WALLET_ADDRESS:-}
@@ -50,6 +50,9 @@ x-gateway-env: &gateway-env
   JUPITER_QUOTE_API: ${JUPITER_QUOTE_API:-https://lite-api.jup.ag/swap/v1/quote}
   JUPITER_SWAP_API: ${JUPITER_SWAP_API:-https://lite-api.jup.ag/swap/v1/swap}
   MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-250}
+  MAX_ROUND_TRIP_LOSS_PCT: ${MAX_ROUND_TRIP_LOSS_PCT:-6.0}
+  MAX_TOKEN2022_FEE_BPS: ${MAX_TOKEN2022_FEE_BPS:-100}
+  MAX_QUEUE_DROP_PCT: ${MAX_QUEUE_DROP_PCT:-8}
   MAX_TRADE_SOL: ${MAX_TRADE_SOL:-0.5}
   MAX_SNIPE_SOL: ${MAX_SNIPE_SOL:-0.15}
   MAX_CONCURRENT_POSITIONS: ${MAX_CONCURRENT_POSITIONS:-4}
@@ -194,7 +197,12 @@ services:
     build:
       context: .
       dockerfile: infra/recorder/Dockerfile
-    command: ["python", "-m", "packages.shield.scheduler"]
+    # Starts as root only to repair ownership of volumes created by earlier images, then drops to UID 10001.
+    user: "0:0"
+    command:
+      - sh
+      - -c
+      - chown -R 10001:10001 /app/packages/shield/models && exec setpriv --reuid=10001 --regid=10001 --clear-groups env HOME=/home/recorder python -m packages.shield.scheduler
     restart: unless-stopped
     depends_on:
       postgres:
@@ -222,6 +230,8 @@ services:
         condition: service_healthy
     expose:
       - "8787"
+    volumes:
+      - shieldmodels:/app/packages/shield/models:ro
     environment:
       <<: *gateway-env
     healthcheck:

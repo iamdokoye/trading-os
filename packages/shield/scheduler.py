@@ -24,6 +24,7 @@ logging.basicConfig(
 logger = logging.getLogger("shield.scheduler")
 
 INTERVAL_SECONDS = int(os.getenv("SHIELD_RETRAIN_INTERVAL_SECONDS", str(24 * 3600)))
+RETRY_SECONDS = int(os.getenv("SHIELD_RETRY_INTERVAL_SECONDS", "900"))
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
 
@@ -36,7 +37,7 @@ async def publish_alert(message: str) -> None:
         logger.warning("Failed to publish shield alert: %s", exc)
 
 
-async def run_once() -> None:
+async def run_once() -> dict:
     res = await train_and_evaluate(db_url=DB_URL, promote=True)
     logger.info("Shield retrain result: %s", json.dumps(res))
     if res.get("promoted"):
@@ -49,6 +50,7 @@ async def run_once() -> None:
             f"• OOS Samples: {res.get('oos_samples')} | Avg AUC: *{res.get('avg_oos_auc')}* | Brier: {res.get('avg_oos_brier')}\n"
             f"• AUCs: rug={rug_auc} | dump5m={dump_auc} | win2x={win_auc}"
         )
+    return res
 
 
 async def main() -> None:
@@ -68,12 +70,17 @@ async def main() -> None:
     except Exception as exc:
         logger.warning("Schema check skipped: %s", exc)
     while not stop_event.is_set():
+        wait_seconds = INTERVAL_SECONDS
         try:
-            await run_once()
+            res = await run_once()
+            if res.get("status") in ("insufficient_data", "insufficient_oos_split"):
+                wait_seconds = min(INTERVAL_SECONDS, RETRY_SECONDS)
+                logger.info("Insufficient data for Shield retrain; retrying in %ds.", wait_seconds)
         except Exception as exc:
-            logger.exception("Shield retrain failed: %s", exc)
+            wait_seconds = min(INTERVAL_SECONDS, RETRY_SECONDS)
+            logger.exception("Shield retrain failed (retrying in %ds): %s", wait_seconds, exc)
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=INTERVAL_SECONDS)
+            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
         except asyncio.TimeoutError:
             continue
 

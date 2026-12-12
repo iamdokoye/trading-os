@@ -8,19 +8,35 @@
  *      1. Mint & freeze authority revoked
  *      2. Zero dangerous Token-2022 extensions (transferHook, permanentDelegate, frozen, >5% fee)
  *      3. Round-trip Jupiter buy->sell honeypot check passing
- *      4. Predictive Shield pRug < 0.78 & zero Unicode spoof
- *      5. Strong early buy-flow imbalance (buys >= 10 and buys/sells >= 1.3x)
+ *      4. Predictive Shield pRug < 0.60, pWinner2x >= 0.16 & zero Unicode spoof
+ *      5. Strong early buy-flow imbalance (liq >= $18k, buys >= 20, buys/sells >= 1.5x)
  *  - Scales Jito priority tip dynamically based on Predictive Shield pWinner2x.
  *  - Routes to `queue:exec` under `snipe_migration` where `@trading-os/risk` clamps
  *    allocation to the micro-risk snipe sleeve (<= 0.5% equity / <= 0.15 SOL, max 3 slots).
  */
 import { Redis } from "ioredis";
 import { config } from "./config.js";
-import { closeConnections, dbPool, ensureSchema, getRecentSymbolCollisionCount, recordGatekeeperAudit, redis } from "./db.js";
+import {
+  closeConnections,
+  dbPool,
+  ensureSchema,
+  getRecentSymbolCollisionCount,
+  recordGatekeeperAudit,
+  redis,
+} from "./db.js";
 import { resolveToken, type ResolvedToken } from "./parser.js";
 import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
-import { buildShieldFeaturesFromToken, scoreWithShield } from "./shield.js";
+import {
+  buildShieldFeaturesFromToken,
+  loadHistoryShieldFeatures,
+  recordShieldPrediction,
+  scoreWithShield,
+} from "./shield.js";
 import { vetAndEnqueueSignal } from "./strategy_common.js";
+
+export const SNIPE_MIN_LIQUIDITY_USD = 18_000;
+export const SNIPE_MAX_RUG_PROB = 0.60;
+export const SNIPE_MIN_WINNER_2X_PROB = 0.16;
 
 export interface SnipeEligibility {
   eligible: boolean;
@@ -41,18 +57,21 @@ export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
   if (token.isBondingCurve) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: "Bonding curve (not migrated)" };
   }
-  if (liq < 10_000) {
-    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Liquidity $${Math.round(liq)} < $10,000 snipe floor` };
+  if (liq < SNIPE_MIN_LIQUIDITY_USD) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Liquidity $${Math.round(liq)} < $${SNIPE_MIN_LIQUIDITY_USD.toLocaleString("en-US")} snipe floor` };
   }
-  if (buys5m < 10) {
-    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Low 5m buy velocity (${buys5m} < 10)` };
+  if (buys5m < 20) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Low 5m buy velocity (${buys5m} < 20)` };
   }
   const ratio = buys5m / Math.max(1, sells5m);
-  if (ratio < 1.3) {
-    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Buy/sell ratio ${ratio.toFixed(2)} < 1.30` };
+  if (ratio < 1.5) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Buy/sell ratio ${ratio.toFixed(2)} < 1.50` };
   }
-  if (priceChange5m < -20) {
+  if (priceChange5m < -15) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Already dumping (${priceChange5m.toFixed(1)}% in 5m)` };
+  }
+  if (priceChange5m > 120) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Vertical chase (${priceChange5m.toFixed(1)}% in 5m > 120%)` };
   }
 
   const score = Math.min(100, Math.round(45 + Math.min(25, buys5m * 0.5) + Math.min(30, (ratio - 1) * 15)));
@@ -72,7 +91,13 @@ const snipedOrChecked = new Map<string, number>();
 async function processSnipeCandidate(mint: string): Promise<void> {
   const now = Date.now();
   if ((snipedOrChecked.get(mint) ?? 0) > now) return;
-  snipedOrChecked.set(mint, now + 10 * 60 * 1000);
+  // Short in-flight lock during resolution/audit; extended to 10m once actually audited.
+  snipedOrChecked.set(mint, now + 30_000);
+  if (snipedOrChecked.size > 2000) {
+    for (const [k, exp] of snipedOrChecked.entries()) {
+      if (exp <= now) snipedOrChecked.delete(k);
+    }
+  }
 
   const resolved = await resolveToken(mint);
   if (!resolved) return;
@@ -82,8 +107,19 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     return;
   }
 
-  // Run rapid Gatekeeper once (strict fail-closed honeypot + bundle check) and pass to vetAndEnqueueSignal
-  const audit = await auditToken(resolved, { requireHoneypotVerified: true, requireBundleCheck: true });
+  const poolAgeMinutes = resolved.pairCreatedAt
+    ? (Date.now() - resolved.pairCreatedAt.getTime()) / 60000
+    : null;
+  if (poolAgeMinutes !== null && poolAgeMinutes < 1.5) {
+    // Allow brief retry after clearing immediate block-0 sniper chaos
+    return;
+  }
+
+  // Once velocity & initial age clear, lock out for 10m so we don't spam RPC/Gatekeeper on the same pool
+  snipedOrChecked.set(mint, now + 10 * 60 * 1000);
+
+  // Run rapid Gatekeeper once (strict fail-closed honeypot + on-chain authority/ext checks) and pass to vetAndEnqueueSignal
+  const audit = await auditToken(resolved, { requireHoneypotVerified: true });
   const gkFlags = extractGatekeeperFlags(audit);
   void recordGatekeeperAudit({
     mintAddress: resolved.mint,
@@ -103,9 +139,18 @@ async function processSnipeCandidate(mint: string): Promise<void> {
   }
 
   const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
-  const shield = scoreWithShield(buildShieldFeaturesFromToken(resolved, audit, copycatCount), {
-    maxRugProb: 0.78,
-    emergencyDumpProb: 0.88,
+  const history = await loadHistoryShieldFeatures(resolved.mint);
+  const features = buildShieldFeaturesFromToken(resolved, audit, copycatCount, history);
+  const shield = scoreWithShield(features, {
+    maxRugProb: SNIPE_MAX_RUG_PROB,
+    emergencyDumpProb: 0.80,
+    minWinner2xProb: SNIPE_MIN_WINNER_2X_PROB,
+  });
+  void recordShieldPrediction({
+    mintAddress: resolved.mint,
+    context: "pre_entry",
+    score: shield,
+    features,
   });
   if (shield.blockEntry) {
     console.log(`[bot-4:snipe] Shield blocked ${resolved.symbol}: ${shield.reasons.join(", ")}`);
@@ -123,6 +168,7 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     mint: resolved.mint,
     resolved,
     audit,
+    shield,
     strategy: "snipe_migration",
     solAmount: snipeSizeSol,
     jitoTipSol: boostedTip,
@@ -130,8 +176,9 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     score: vel.score,
     rationale: `SNIPE: ${vel.reason}`,
     allowFreshPool: true,
-    maxRugProb: 0.78,
-    minLiquidityUsd: 10_000,
+    maxRugProb: SNIPE_MAX_RUG_PROB,
+    minWinner2xProb: SNIPE_MIN_WINNER_2X_PROB,
+    minLiquidityUsd: SNIPE_MIN_LIQUIDITY_USD,
   });
 
   if (res.enqueued) {

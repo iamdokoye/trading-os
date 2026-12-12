@@ -387,11 +387,17 @@ async function buildSnapshot(
       avg_cp: number | null;
       avg_drift5s: number | null;
     }>(
-      `SELECT strategy, count(*)::int AS fills, count(*) FILTER (WHERE fill_ok)::int AS ok_fills,
-              avg(jupiter_quoted_impact_pct)::float AS avg_jup,
-              avg(cp_modeled_impact_pct)::float AS avg_cp,
-              avg(abs(latency_drift_5s_pct))::float AS avg_drift5s
-       FROM paper_fills GROUP BY strategy`
+      `SELECT pf.strategy,
+              count(*)::int AS fills,
+              count(*) FILTER (WHERE pf.fill_ok)::int AS ok_fills,
+              avg(pf.jupiter_quoted_impact_pct) FILTER (WHERE pf.fill_ok)::float AS avg_jup,
+              avg(pf.cp_modeled_impact_pct) FILTER (WHERE pf.fill_ok)::float AS avg_cp,
+              avg(abs(pf.latency_drift_5s_pct)) FILTER (WHERE pf.fill_ok)::float AS avg_drift5s
+       FROM paper_fills pf
+       LEFT JOIN positions p ON p.id = pf.position_id
+       WHERE p.cohort = $1 OR (pf.position_id IS NULL AND $1 = $2)
+       GROUP BY pf.strategy`,
+      [cohort, config.cohort]
     ),
     safeQuery<{
       working_capital_sol: number;
@@ -608,17 +614,18 @@ async function buildSnapshot(
     const cur = fillBuckets.get(b) ?? { fills: 0, ok: 0, jupSum: 0, jupN: 0, cpSum: 0, cpN: 0, dSum: 0, dN: 0 };
     cur.fills += r.fills;
     cur.ok += r.ok_fills;
+    const w = Math.max(1, r.ok_fills);
     if (r.avg_jup !== null) {
-      cur.jupSum += r.avg_jup * r.fills;
-      cur.jupN += r.fills;
+      cur.jupSum += r.avg_jup * w;
+      cur.jupN += w;
     }
     if (r.avg_cp !== null) {
-      cur.cpSum += r.avg_cp * r.fills;
-      cur.cpN += r.fills;
+      cur.cpSum += r.avg_cp * w;
+      cur.cpN += w;
     }
     if (r.avg_drift5s !== null) {
-      cur.dSum += r.avg_drift5s * r.fills;
-      cur.dN += r.fills;
+      cur.dSum += r.avg_drift5s * w;
+      cur.dN += w;
     }
     fillBuckets.set(b, cur);
   }

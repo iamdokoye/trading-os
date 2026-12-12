@@ -3,6 +3,7 @@ import { evaluateExitDecision, type OpenPositionState } from "./exit_analyzer.js
 import { analyzeSlotClustering, extractGatekeeperFlags, type GatekeeperReport } from "./gatekeeper.js";
 import {
   clearStaticShieldCache,
+  computeHistoryFeatures,
   extractTokenTextSignals,
   loadStaticShieldFeatures,
   pickStaticFeatures,
@@ -16,6 +17,7 @@ import {
   type Bar15m,
 } from "./strategies_conservative.js";
 import { evaluateSnipeVelocity } from "./worker-snipe.js";
+import { checkEntryDrift } from "./exit_pricing.js";
 import type { ResolvedToken } from "./parser.js";
 
 function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
@@ -79,6 +81,36 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   });
   assert.equal(houseMoney.action, "PARTIAL_TP");
   assert.ok(houseMoney.sellPctOfOriginal >= 60);
+
+  // Stop must NOT ratchet to a -5% loss at +16% peak; at +22% peak it ratchets to +2% true breakeven
+  const consPos = makePos("exp-002-managed-5layer", 30000);
+  const sub20Peak = evaluateExitDecision(
+    { ...consPos, peakPriceUsd: 1.16 },
+    {
+      priceUsd: 0.96, // -4% should HOLD (not stopped out at -5%!)
+      liquidityUsd: 30000,
+      volume5mUsd: 5000,
+      buys5m: 10,
+      sells5m: 10,
+      priceChange5mPct: -2,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(sub20Peak.action, "HOLD");
+
+  const above20Peak = evaluateExitDecision(
+    { ...consPos, peakPriceUsd: 1.22 },
+    {
+      priceUsd: 1.01, // +1% falls below +2% ratcheted breakeven stop -> TRAIL_STOP
+      liquidityUsd: 30000,
+      volume5mUsd: 5000,
+      buys5m: 10,
+      sells5m: 10,
+      priceChange5mPct: -2,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(above20Peak.action, "TRAIL_STOP");
 }
 
 // 2. Predictive Shield emergency dump exit
@@ -202,6 +234,23 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   const vel = evaluateSnipeVelocity(tok);
   assert.equal(vel.eligible, true);
   assert.ok(vel.dynamicJitoTipSol >= 0.0005 && vel.dynamicJitoTipSol <= 0.0012);
+
+  // Rejects thin <$18k pools, low <20 buy count, and vertical >120% chases
+  assert.equal(evaluateSnipeVelocity({ ...tok, liquidityUsd: 14_000 }).eligible, false);
+  assert.equal(
+    evaluateSnipeVelocity({
+      ...tok,
+      rawPair: { ...tok.rawPair!, txns: { m5: { buys: 12, sells: 3 } } },
+    }).eligible,
+    false
+  );
+  assert.equal(
+    evaluateSnipeVelocity({
+      ...tok,
+      rawPair: { ...tok.rawPair!, priceChange: { m5: 150 } },
+    }).eligible,
+    false
+  );
 
   // minWinner2xProb gate blocks low-upside setups even if pRug is acceptable
   const flatFeatures: ShieldFeatures = {
@@ -380,6 +429,7 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
       "Cannot sell (honeypot)",
       "Top-10 non-vault holders 45% > 30% max",
       "Pool age 5m < 15m minimum (block-0 PVP zone)",
+      "LP not sufficiently burned/locked (0.0% locked)",
     ],
     warnings: ["RugCheck danger flags: Top holders"],
   };
@@ -390,8 +440,45 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     "honeypot",
     "top10_concentration",
     "pool_too_young",
+    "lp_not_locked",
   ]);
   assert.deepEqual(flags.warningFlags, ["rugcheck_danger"]);
+}
+
+// Queued entries are re-validated in both directions and fail closed without a live price
+{
+  const base = {
+    queuedPriceUsd: 1,
+    queuedLiquidityUsd: 30_000,
+    live: { priceUsd: 1, liquidityUsd: 30_000 },
+    maxChasePct: 2.5,
+    maxDropPct: 8,
+    maxLiquidityDropPct: 15,
+    minSafeLiquidityUsd: 8_000,
+  };
+  assert.equal(checkEntryDrift(base), null);
+  assert.equal(checkEntryDrift({ ...base, live: { priceUsd: 0.95, liquidityUsd: 29_000 } }), null);
+  assert.match(checkEntryDrift({ ...base, live: undefined })!, /no live price/);
+  assert.match(checkEntryDrift({ ...base, live: { priceUsd: 1.04, liquidityUsd: 30_000 } })!, /chase limit/);
+  assert.match(checkEntryDrift({ ...base, live: { priceUsd: 0.88, liquidityUsd: 30_000 } })!, /price fell/);
+  assert.match(checkEntryDrift({ ...base, live: { priceUsd: 1, liquidityUsd: 24_000 } })!, /liquidity fell/);
+  assert.match(checkEntryDrift({ ...base, live: { priceUsd: 1, liquidityUsd: 5_000 } })!, /safe floor/);
+}
+
+// History features match the trainer's definitions and ignore stale snapshots
+{
+  const now = new Date("2026-01-01T00:10:00Z");
+  const bar = (minute: number, priceUsd: number, liquidityUsd: number) => ({
+    at: new Date(Date.UTC(2026, 0, 1, 0, minute)),
+    priceUsd,
+    liquidityUsd,
+  });
+  const h = computeHistoryFeatures([bar(0, 1, 20_000), bar(4, 2, 40_000), bar(9, 1.5, 30_000)], now)!;
+  assert.equal(h.liq_change_5m_pct, -25); // against the 00:04 bar
+  assert.equal(h.liq_drawdown_peak_pct, 25);
+  assert.equal(h.price_drawdown_peak_pct, 25);
+  assert.equal(computeHistoryFeatures([bar(0, 1, 20_000)], now), null);
+  assert.equal(computeHistoryFeatures([], now), null);
 }
 
 console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

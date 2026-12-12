@@ -24,6 +24,45 @@ export function impliedPriceUsdFromQuote(
   return entryPriceUsd * (quotedSol / costBasisSol);
 }
 
+export interface EntryDriftInput {
+  queuedPriceUsd: number;
+  queuedLiquidityUsd: number;
+  /** Fresh market read at execution time; undefined when the lookup failed. */
+  live: { priceUsd: number; liquidityUsd: number } | undefined;
+  maxChasePct: number;
+  maxDropPct: number;
+  maxLiquidityDropPct: number;
+  minSafeLiquidityUsd: number;
+}
+
+/**
+ * Re-validates an automated entry against the market as it is now, not as it was when the signal was queued.
+ * Returns the abort reason, or null when the entry may proceed. Fails closed when there is no fresh price.
+ */
+export function checkEntryDrift(i: EntryDriftInput): string | null {
+  if (!i.live || i.live.priceUsd <= 0) return "Aborted: no live price at execution time.";
+  const { priceUsd, liquidityUsd } = i.live;
+  if (liquidityUsd < i.minSafeLiquidityUsd) {
+    return `Aborted: live liquidity $${Math.round(liquidityUsd)} < $${i.minSafeLiquidityUsd} safe floor.`;
+  }
+  if (i.queuedLiquidityUsd > 0) {
+    const liqDropPct = ((i.queuedLiquidityUsd - liquidityUsd) / i.queuedLiquidityUsd) * 100;
+    if (liqDropPct > i.maxLiquidityDropPct) {
+      return `Aborted: liquidity fell ${liqDropPct.toFixed(2)}% while queued (limit ${i.maxLiquidityDropPct}%).`;
+    }
+  }
+  if (i.queuedPriceUsd > 0) {
+    const driftPct = ((priceUsd - i.queuedPriceUsd) / i.queuedPriceUsd) * 100;
+    if (driftPct > i.maxChasePct) {
+      return `Aborted: queued price drift +${driftPct.toFixed(2)}% exceeds ${i.maxChasePct.toFixed(2)}% chase limit.`;
+    }
+    if (-driftPct > i.maxDropPct) {
+      return `Aborted: price fell ${(-driftPct).toFixed(2)}% while queued (limit ${i.maxDropPct.toFixed(2)}%).`;
+    }
+  }
+  return null;
+}
+
 export interface ReplayResult {
   /** First non-HOLD decision found in the missed window, or null if none. */
   decision: ExitDecision | null;

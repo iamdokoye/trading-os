@@ -16,6 +16,7 @@ export const solanaConnection = new Connection(config.rpcUrl, {
 export interface RugCheckSummary {
   status: "ok" | "unindexed" | "error";
   score: number | null;
+  lpLockedPct?: number | null;
   risks: Array<{ name: string; level: string; description?: string }>;
 }
 
@@ -67,7 +68,7 @@ function inspectToken2022Extensions(extensions: ParsedMintExtension[] | undefine
       const newer = (state.newerTransferFee as { transferFeeBasisPoints?: number } | undefined)?.transferFeeBasisPoints ?? 0;
       const older = (state.olderTransferFee as { transferFeeBasisPoints?: number } | undefined)?.transferFeeBasisPoints ?? 0;
       const maxFeeBps = Math.max(Number(newer) || 0, Number(older) || 0);
-      if (maxFeeBps > 500) {
+      if (maxFeeBps > config.maxToken2022FeeBps) {
         dangerous.push(`transferFee(${(maxFeeBps / 100).toFixed(1)}%)`);
       }
     }
@@ -184,13 +185,24 @@ export async function simulateRoundTrip(
 
     const probeLamports = probeSol * 1_000_000_000;
     const roundTripLossPct = Number((((probeLamports - backLamports) / probeLamports) * 100).toFixed(2));
-    if (roundTripLossPct > 18) {
+    const sellImpactPct = Number(sellQuote.priceImpactPct || 0) * 100;
+    const maxSingleSideImpactPct = (config.maxSlippageBps / 100) * 1.5;
+    if (roundTripLossPct > config.maxRoundTripLossPct) {
       return {
         status: "high_tax",
         buyOk: true,
         sellOk: true,
         roundTripLossPct,
-        reason: `Round-trip loss ${roundTripLossPct}% exceeds 18% safety cap (hidden tax / illiquid route).`,
+        reason: `Round-trip loss ${roundTripLossPct}% exceeds ${config.maxRoundTripLossPct}% safety cap (hidden tax / illiquid route).`,
+      };
+    }
+    if (sellImpactPct > maxSingleSideImpactPct) {
+      return {
+        status: "high_tax",
+        buyOk: true,
+        sellOk: true,
+        roundTripLossPct,
+        reason: `Reverse sell impact ${sellImpactPct.toFixed(2)}% exceeds ${maxSingleSideImpactPct.toFixed(2)}% safety cap (illiquid exit route).`,
       };
     }
 
@@ -270,22 +282,24 @@ async function fetchRugCheck(mint: string): Promise<RugCheckSummary> {
       headers: { Accept: "application/json" },
     });
     if (resp.status === 404) {
-      return { status: "unindexed", score: null, risks: [] };
+      return { status: "unindexed", score: null, lpLockedPct: null, risks: [] };
     }
     if (!resp.ok) {
-      return { status: "error", score: null, risks: [] };
+      return { status: "error", score: null, lpLockedPct: null, risks: [] };
     }
     const data = (await resp.json()) as {
       score?: number;
+      lpLockedPct?: number;
       risks?: Array<{ name: string; level: string; description?: string }>;
     };
     return {
       status: "ok",
       score: typeof data.score === "number" ? data.score : null,
+      lpLockedPct: typeof data.lpLockedPct === "number" ? data.lpLockedPct : null,
       risks: Array.isArray(data.risks) ? data.risks : [],
     };
   } catch {
-    return { status: "error", score: null, risks: [] };
+    return { status: "error", score: null, lpLockedPct: null, risks: [] };
   }
 }
 
@@ -368,7 +382,7 @@ export async function auditToken(
     }),
     withTimeout(checkTop10Concentration(mintPubkey, null), 3000, null),
     token.isBondingCurve
-      ? Promise.resolve<RugCheckSummary>({ status: "unindexed", score: null, risks: [] })
+      ? Promise.resolve<RugCheckSummary>({ status: "unindexed", score: null, lpLockedPct: null, risks: [] })
       : fetchRugCheck(token.mint),
     token.isBondingCurve
       ? Promise.resolve<HoneypotSimulationResult>({
@@ -414,13 +428,21 @@ export async function auditToken(
   if (mintCheck.mintAuthorityRevoked === false) {
     failures.push("Mint authority is NOT revoked");
   } else if (mintCheck.mintAuthorityRevoked === null) {
-    warnings.push("Could not verify mint authority via RPC");
+    if (options.requireHoneypotVerified) {
+      failures.push("Could not verify mint authority via RPC");
+    } else {
+      warnings.push("Could not verify mint authority via RPC");
+    }
   }
 
   if (mintCheck.freezeAuthorityRevoked === false) {
     failures.push("Freeze authority is NOT revoked (honeypot risk)");
   } else if (mintCheck.freezeAuthorityRevoked === null) {
-    warnings.push("Could not verify freeze authority via RPC");
+    if (options.requireHoneypotVerified) {
+      failures.push("Could not verify freeze authority via RPC");
+    } else {
+      warnings.push("Could not verify freeze authority via RPC");
+    }
   }
 
   if (mintCheck.dangerousExtensions.length > 0) {
@@ -438,13 +460,9 @@ export async function auditToken(
     }
   }
 
-  // 3b. Slot-0 sniper bundle check
+  // 3b. Slot-0 sniper bundle check (informational warning; Gatekeeper blocks honeypots/rug mechanics only)
   if (bundleRisk.highRisk) {
-    if (options.requireBundleCheck) {
-      failures.push(bundleRisk.reason);
-    } else {
-      warnings.push(bundleRisk.reason);
-    }
+    warnings.push(bundleRisk.reason);
   }
 
   // 3. Liquidity check
@@ -463,17 +481,33 @@ export async function auditToken(
     warnings.push("Pool creation time unknown");
   }
 
-  // 5. Top-10 holder concentration check (RULES.md §2: <= 30%)
+  // 5. Top-10 holder concentration check (warning here; scored by Predictive Shield)
   if (top10ExclVaultPct !== null && top10ExclVaultPct > config.maxTop10ConcentrationPct) {
-    failures.push(
+    warnings.push(
       `Top-10 non-vault holders ${top10ExclVaultPct}% > ${config.maxTop10ConcentrationPct}% max`
     );
   }
 
-  // 6. RugCheck danger flags
+  // 6. Proven LP lock/burn failure & RugCheck flags (never reject fresh pools just because RugCheck hasn't indexed them)
   const dangerRisks = rugCheck.risks.filter((r) => r.level?.toLowerCase() === "danger");
-  if (dangerRisks.length > 0) {
-    warnings.push(`RugCheck danger flags: ${dangerRisks.map((r) => r.name).join(", ")}`);
+  const lpDanger = dangerRisks.some((r) => /\b(lp|unlocked|liquidity)\b/i.test(r.name || ""));
+  const lpLockedPct = rugCheck.lpLockedPct ?? null;
+  if (
+    lpDanger ||
+    (rugCheck.status === "ok" &&
+      lpLockedPct !== null &&
+      lpLockedPct < 80 &&
+      poolAgeMinutes !== null &&
+      poolAgeMinutes <= 360)
+  ) {
+    const pctStr = lpLockedPct !== null ? `${lpLockedPct.toFixed(1)}%` : "unverified";
+    failures.push(`LP not sufficiently burned/locked (${pctStr} locked)`);
+  } else if (rugCheck.status === "ok" && lpLockedPct === null) {
+    warnings.push("LP lock status unverified (RugCheck missing lpLockedPct)");
+  }
+  const nonLpDangerRisks = dangerRisks.filter((r) => !/\b(lp|unlocked|liquidity)\b/i.test(r.name || ""));
+  if (nonLpDangerRisks.length > 0) {
+    warnings.push(`RugCheck danger flags: ${nonLpDangerRisks.map((r) => r.name).join(", ")}`);
   } else if (rugCheck.status === "unindexed") {
     warnings.push("RugCheck not indexed yet (fresh token)");
   }
@@ -512,6 +546,8 @@ function classifyFlagText(text: string): string {
   if (s.includes("block-0 pvp")) return "pool_too_young";
   if (s.includes("creation time unknown")) return "pool_age_unknown";
   if (s.includes("top-10")) return "top10_concentration";
+  if (s.includes("lp lock status unverified")) return "lp_unverified";
+  if (s.includes("lp not sufficiently") || s.includes("lp unlocked")) return "lp_not_locked";
   if (s.includes("rugcheck danger")) return "rugcheck_danger";
   if (s.includes("rugcheck not indexed")) return "rugcheck_unindexed";
   return "other";

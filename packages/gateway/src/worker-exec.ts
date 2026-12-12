@@ -11,7 +11,7 @@
  *     Jupiter quoted impact vs. constant-product modeled impact.
  */
 import { LAMPORTS_PER_SOL } from "@solana/web3.js";
-import { computeUnrealizedPnlSol, RiskEngineStore } from "@trading-os/risk";
+import { classifySleeve, computeUnrealizedPnlSol, RiskEngineStore } from "@trading-os/risk";
 import { Redis } from "ioredis";
 import { config } from "./config.js";
 import {
@@ -59,11 +59,12 @@ import {
   type LiveMarketTick,
   type OpenPositionState,
 } from "./exit_analyzer.js";
-import { impliedPriceUsdFromQuote, replayMissedWindow } from "./exit_pricing.js";
+import { checkEntryDrift, impliedPriceUsdFromQuote, replayMissedWindow } from "./exit_pricing.js";
 import { auditToken } from "./gatekeeper.js";
 import { resolveToken } from "./parser.js";
 import {
   buildShieldFeaturesFromToken,
+  loadHistoryShieldFeatures,
   loadStaticShieldFeatures,
   recordShieldPrediction,
   scoreWithShield,
@@ -81,6 +82,13 @@ interface DexLivePair {
   volume?: { m5?: number; h1?: number };
   txns?: { m5?: { buys?: number; sells?: number } };
   priceChange?: { m5?: number };
+}
+
+function exitTipForPosition(pos: OpenPositionState): number {
+  if (classifySleeve(pos.strategy) === "snipe") {
+    return Math.min(config.jitoTipSol, Math.max(0.0003, Number((pos.entrySol * 0.015).toFixed(4))));
+  }
+  return config.jitoTipSol;
 }
 
 /**
@@ -429,6 +437,33 @@ async function handleManualSellJob(job: ExecJobPayload): Promise<void> {
 
 const riskStore = new RiskEngineStore(dbPool);
 
+async function abortBuyEntry(params: {
+  job: ExecJobPayload;
+  approvedSol: number;
+  execPriceUsd: number;
+  execLiquidityUsd: number;
+  jupiterImpactPct: number | null;
+  cpImpactPct: number;
+  errMsg: string;
+}): Promise<void> {
+  await recordPaperFill({
+    positionId: null,
+    mintAddress: params.job.mint,
+    strategy: params.job.strategy,
+    side: "BUY",
+    solAmount: params.approvedSol,
+    priceT0Usd: params.execPriceUsd,
+    liquidityUsd: params.execLiquidityUsd,
+    jupiterQuotedImpactPct: params.jupiterImpactPct,
+    cpModeledImpactPct: params.cpImpactPct,
+    fillOk: false,
+    notes: params.errMsg,
+  });
+  if (params.job.sourceOrderId) {
+    await updateLimitOrderStatus(params.job.sourceOrderId, "failed", params.errMsg);
+  }
+}
+
 async function handleExecJob(job: ExecJobPayload): Promise<void> {
   if (job.action === "SELL") {
     await handleManualSellJob(job);
@@ -501,7 +536,12 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
       ? await getRecentSymbolCollisionCount(resolvedForShield.symbol, resolvedForShield.mint)
       : 0;
     const preFeatures: ShieldFeatures | null = resolvedForShield
-      ? buildShieldFeaturesFromToken(resolvedForShield, shieldAudit, copycatCount)
+      ? buildShieldFeaturesFromToken(
+          resolvedForShield,
+          shieldAudit,
+          copycatCount,
+          await loadHistoryShieldFeatures(resolvedForShield.mint)
+        )
       : null;
     const shieldRes = preFeatures ? scoreWithShield(preFeatures) : null;
     if (preFeatures && shieldRes) {
@@ -541,59 +581,116 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
     return;
   }
 
-  // 2. Fetch live quote & compute both Jupiter impact and constant-product impact
+  // 2. Refresh live market tick, guard against queue-chase drift, & fetch Jupiter quote
+  const preTicks = await fetchLiveTicksForMints([job.mint]);
+  const liveEntryTick = preTicks.get(job.mint);
+  const execPriceUsd =
+    liveEntryTick && liveEntryTick.priceUsd > 0 ? liveEntryTick.priceUsd : job.priceUsd;
+  const execLiquidityUsd =
+    liveEntryTick && liveEntryTick.liquidityUsd > 0 ? liveEntryTick.liquidityUsd : job.liquidityUsd;
+  const maxImpactPct = approvedSlippageBps / 100;
+
   const solUsd = await getLiveSolUsdPrice();
-  const cpImpactPct = computeConstantProductImpactPct(approvedSol * solUsd, job.liquidityUsd);
+  const cpImpactPct = computeConstantProductImpactPct(approvedSol * solUsd, execLiquidityUsd);
+
+  if (job.strategy !== "manual_tg") {
+    const errMsg = checkEntryDrift({
+      queuedPriceUsd: job.priceUsd,
+      queuedLiquidityUsd: job.liquidityUsd,
+      live: liveEntryTick,
+      maxChasePct: maxImpactPct,
+      maxDropPct: config.maxQueueDropPct,
+      maxLiquidityDropPct: config.liqDrainSingleTickPct,
+      minSafeLiquidityUsd: config.minSafeLiquidityUsd,
+    });
+    if (errMsg) {
+      await abortBuyEntry({
+        job,
+        approvedSol,
+        execPriceUsd,
+        execLiquidityUsd,
+        jupiterImpactPct: null,
+        cpImpactPct,
+        errMsg,
+      });
+      console.warn(`[bot-3] Entry abort for ${job.symbol}: ${errMsg}`);
+      return;
+    }
+  }
+
   const fill = await executeBuyOrder(job.mint, approvedSol, {
     slippageBps: approvedSlippageBps,
     jitoTipSol: job.jitoTipSol,
   });
 
   if (!fill.ok) {
-    await recordPaperFill({
-      positionId: null,
-      mintAddress: job.mint,
-      strategy: job.strategy,
-      side: "BUY",
-      solAmount: approvedSol,
-      priceT0Usd: job.priceUsd,
-      liquidityUsd: job.liquidityUsd,
-      jupiterQuotedImpactPct: fill.priceImpactPct || null,
-      cpModeledImpactPct: cpImpactPct,
-      fillOk: false,
-      notes: fill.error,
+    const errMsg = fill.error || "Buy execution failed";
+    await abortBuyEntry({
+      job,
+      approvedSol,
+      execPriceUsd,
+      execLiquidityUsd,
+      jupiterImpactPct: fill.priceImpactPct || null,
+      cpImpactPct,
+      errMsg,
     });
-    if (job.sourceOrderId) {
-      await updateLimitOrderStatus(job.sourceOrderId, "failed", fill.error);
-    }
-    console.warn(`[bot-3] Order aborted for ${job.symbol}: ${fill.error}`);
-    await publishAlert(`🛑 *BOT 3 ENTRY ABORTED* — *${job.symbol}*\n• Reason: ${fill.error}`);
+    console.warn(`[bot-3] Order aborted for ${job.symbol}: ${errMsg}`);
+    await publishAlert(`🛑 *BOT 3 ENTRY ABORTED* — *${job.symbol}*\n• Reason: ${errMsg}`);
     return;
   }
 
   // Also enforce constant-product depth slippage cap when Jupiter quote reads 0%
   const worstImpactPct = Math.max(fill.priceImpactPct, cpImpactPct);
-  const maxImpactPct = approvedSlippageBps / 100;
   if (worstImpactPct > maxImpactPct) {
     const errMsg = `Depth impact ${worstImpactPct.toFixed(2)}% (CP=${cpImpactPct.toFixed(2)}%, Jup=${fill.priceImpactPct.toFixed(2)}%) exceeds limit (${maxImpactPct.toFixed(2)}%).`;
-    await recordPaperFill({
-      positionId: null,
-      mintAddress: job.mint,
-      strategy: job.strategy,
-      side: "BUY",
-      solAmount: approvedSol,
-      priceT0Usd: job.priceUsd,
-      liquidityUsd: job.liquidityUsd,
-      jupiterQuotedImpactPct: fill.priceImpactPct,
-      cpModeledImpactPct: cpImpactPct,
-      fillOk: false,
-      notes: errMsg,
+    await abortBuyEntry({
+      job,
+      approvedSol,
+      execPriceUsd,
+      execLiquidityUsd,
+      jupiterImpactPct: fill.priceImpactPct,
+      cpImpactPct,
+      errMsg,
     });
-    if (job.sourceOrderId) {
-      await updateLimitOrderStatus(job.sourceOrderId, "failed", errMsg);
-    }
     console.warn(`[bot-3] Depth-slippage abort for ${job.symbol}: ${errMsg}`);
     return;
+  }
+
+  // Verify actual round-trip exit liquidity on paper fills before opening so high-spread routes never enter
+  if (fill.mode === "paper" && job.strategy !== "manual_tg" && fill.estimatedTokensOut && BigInt(fill.estimatedTokensOut) > 0n) {
+    try {
+      const revQuote = await getJupiterSellQuote(job.mint, fill.estimatedTokensOut, approvedSlippageBps);
+      const revSol = Number(revQuote.outAmount || 0) / LAMPORTS_PER_SOL;
+      const rtLossPct = approvedSol > 0 ? ((approvedSol - revSol) / approvedSol) * 100 : 100;
+      const revImpactPct = Number(revQuote.priceImpactPct || 0) * 100;
+      if (rtLossPct > config.maxRoundTripLossPct || revImpactPct > maxImpactPct * 1.5) {
+        const errMsg = `Round-trip spread ${rtLossPct.toFixed(2)}% / sell impact ${revImpactPct.toFixed(2)}% exceeds safety cap (${config.maxRoundTripLossPct}%).`;
+        await abortBuyEntry({
+          job,
+          approvedSol,
+          execPriceUsd,
+          execLiquidityUsd,
+          jupiterImpactPct: Math.max(fill.priceImpactPct, revImpactPct),
+          cpImpactPct,
+          errMsg,
+        });
+        console.warn(`[bot-3] Spread abort for ${job.symbol}: ${errMsg}`);
+        return;
+      }
+    } catch {
+      const errMsg = "Reverse sell quote unavailable at entry; aborting paper fill.";
+      await abortBuyEntry({
+        job,
+        approvedSol,
+        execPriceUsd,
+        execLiquidityUsd,
+        jupiterImpactPct: fill.priceImpactPct,
+        cpImpactPct,
+        errMsg,
+      });
+      console.warn(`[bot-3] ${errMsg} (${job.symbol})`);
+      return;
+    }
   }
 
   // 3. Persist position(s) + record Stage 4 latency fill audit (T+0s, T+5s, T+15s)
@@ -609,8 +706,8 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
       mode: trackMode,
       strategy: strat,
       entrySol: approvedSol,
-      entryPriceUsd: job.priceUsd,
-      entryLiquidityUsd: job.liquidityUsd,
+      entryPriceUsd: execPriceUsd,
+      entryLiquidityUsd: execLiquidityUsd,
       rawTokensHeld: fill.estimatedTokensOut,
       reason: job.rationale,
       metrics: {
@@ -632,21 +729,21 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
     strategy: job.strategy,
     side: "BUY",
     solAmount: approvedSol,
-    priceT0Usd: job.priceUsd,
-    liquidityUsd: job.liquidityUsd,
+    priceT0Usd: execPriceUsd,
+    liquidityUsd: execLiquidityUsd,
     jupiterQuotedImpactPct: fill.priceImpactPct,
     cpModeledImpactPct: cpImpactPct,
     fillOk: true,
     notes: `Opened tracks: ${openedIds.map((x) => `#${x.id}:${x.strategy}`).join(", ")}`,
   });
-  scheduleFillLatencyAudit(fillId, job.mint, job.priceUsd);
+  scheduleFillLatencyAudit(fillId, job.mint, execPriceUsd);
 
   if (job.sourceOrderId) {
     await updateLimitOrderStatus(job.sourceOrderId, "filled", `Opened pos #${openedIds[0].id}`);
   }
 
   // Auto-attach user's default TP / SL limit orders for manual positions when configured
-  if (job.chatId && job.strategy === "manual_tg" && job.priceUsd > 0) {
+  if (job.chatId && job.strategy === "manual_tg" && execPriceUsd > 0) {
     try {
       const settings = await getBotSettings(job.chatId);
       if (settings.defaultTpPct && settings.defaultTpPct > 0) {
@@ -657,7 +754,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
           symbol: job.symbol,
           venue: job.venue,
           orderType: "TAKE_PROFIT",
-          targetPriceUsd: job.priceUsd * (1 + settings.defaultTpPct / 100),
+          targetPriceUsd: execPriceUsd * (1 + settings.defaultTpPct / 100),
           sellPct: 100,
           positionId: openedIds[0].id,
           slippageBps: settings.slippageBps,
@@ -672,7 +769,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
           symbol: job.symbol,
           venue: job.venue,
           orderType: "STOP_LOSS",
-          targetPriceUsd: job.priceUsd * Math.max(0.01, 1 - settings.defaultSlPct / 100),
+          targetPriceUsd: execPriceUsd * Math.max(0.01, 1 - settings.defaultSlPct / 100),
           sellPct: 100,
           positionId: openedIds[0].id,
           slippageBps: settings.slippageBps,
@@ -685,14 +782,14 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
   }
 
   console.log(
-    `[bot-3] ✅ Opened ${openedIds.map((x) => `#${x.id}(${x.strategy})`).join(" + ")}: ${job.symbol} | ${approvedSol} SOL @ $${job.priceUsd.toPrecision(4)} | JupImpact=${fill.priceImpactPct.toFixed(2)}% CPImpact=${cpImpactPct.toFixed(2)}%`
+    `[bot-3] ✅ Opened ${openedIds.map((x) => `#${x.id}(${x.strategy})`).join(" + ")}: ${job.symbol} | ${approvedSol} SOL @ $${execPriceUsd.toPrecision(4)} | JupImpact=${fill.priceImpactPct.toFixed(2)}% CPImpact=${cpImpactPct.toFixed(2)}%`
   );
 
   await publishAlert(
     `${fill.mode === "paper" ? "🧪" : "⚡"} *BOT 3 OPENED (${fill.mode.toUpperCase()})* — *${job.symbol}*\n` +
       `• *Tracks:* ${openedIds.map((x) => `\`#${x.id} ${x.strategy}\``).join(" & ")}\n` +
-      `• *Entry:* ${approvedSol} SOL @ $${job.priceUsd.toPrecision(4)}\n` +
-      `• *Impact:* Jup ${fill.priceImpactPct.toFixed(2)}% | CP Depth ${cpImpactPct.toFixed(2)}% | *Liq:* $${Math.round(job.liquidityUsd).toLocaleString("en-US")}`
+      `• *Entry:* ${approvedSol} SOL @ $${execPriceUsd.toPrecision(4)}\n` +
+      `• *Impact:* Jup ${fill.priceImpactPct.toFixed(2)}% | CP Depth ${cpImpactPct.toFixed(2)}% | *Liq:* $${Math.round(execLiquidityUsd).toLocaleString("en-US")}`
   );
 }
 
@@ -1118,7 +1215,8 @@ async function runWatcherTick(): Promise<void> {
       tick.priceUsd,
       tick.liquidityUsd,
       isEmergency,
-      !isReplay // historical exits can't use a live quote: price them off the snapshot via the depth model
+      !isReplay, // historical exits can't use a live quote: price them off the snapshot via the depth model
+      { jitoTipSol: exitTipForPosition(pos) }
     );
 
     if (exitPricing.liveError) {

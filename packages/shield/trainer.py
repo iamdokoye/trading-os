@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import re
@@ -26,6 +27,8 @@ from typing import Any
 import asyncpg
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger("shield.trainer")
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql:///trading_os")
 MODELS_DIR = Path(__file__).resolve().parent / "models"
@@ -233,19 +236,32 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
             FROM binned
             ORDER BY mint_address, bucket, snapshot_at DESC
         """)
-        # Also fetch live/paper predictions logged online so realized outcomes feed back into retraining
+        # Also fetch live/paper predictions logged online so realized outcomes & real on-chain static features feed back
+        # Newest 5000 (mint, minute) points: the limit must cut by age, not by mint address.
         live_preds = await conn.fetch("""
-            SELECT DISTINCT ON (mint_address, date_bin('1 minute', scored_at, '2020-01-01'::timestamptz))
-                mint_address,
-                date_bin('1 minute', scored_at, '2020-01-01'::timestamptz) AS bucket,
-                p_rug::float,
-                p_dump_5m::float,
-                features
+            SELECT mint_address, date_bin('1 minute', scored_at, '2020-01-01'::timestamptz) AS bucket
             FROM shield_predictions
             WHERE scored_at <= NOW() - INTERVAL '30 minutes'
-            ORDER BY mint_address, date_bin('1 minute', scored_at, '2020-01-01'::timestamptz), scored_at DESC
+            GROUP BY 1, 2
+            ORDER BY 2 DESC, 1
             LIMIT 5000
         """)
+        # One static feature set per mint: the earliest pre-entry score (least look-ahead), else the earliest score.
+        static_preds = await conn.fetch("""
+            SELECT DISTINCT ON (mint_address) mint_address, features
+            FROM shield_predictions
+            WHERE scored_at <= NOW() - INTERVAL '30 minutes'
+            ORDER BY mint_address, (context = 'pre_entry') DESC, scored_at ASC
+        """)
+        try:
+            gk_rows = await conn.fetch("""
+                SELECT DISTINCT ON (mint_address)
+                    mint_address, passed, failure_flags, warning_flags
+                FROM gatekeeper_audits
+                ORDER BY mint_address, audited_at DESC
+            """)
+        except Exception:
+            gk_rows = []
     finally:
         await conn.close()
 
@@ -255,8 +271,26 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
     bar_df = pd.DataFrame([dict(r) for r in bars])
     bars_by_mint = {m: g.sort_values("bucket").reset_index(drop=True) for m, g in bar_df.groupby("mint_address")}
     live_preds_by_mint: dict[str, list[dict[str, Any]]] = {}
+    static_pred_by_mint: dict[str, dict[str, Any]] = {}
     for lp in live_preds:
         live_preds_by_mint.setdefault(lp["mint_address"], []).append(dict(lp))
+    for sp in static_preds:
+        feats_raw = sp["features"]
+        if isinstance(feats_raw, str):
+            try:
+                feats_raw = json.loads(feats_raw)
+            except Exception:
+                feats_raw = {}
+        if isinstance(feats_raw, dict) and feats_raw:
+            static_pred_by_mint[sp["mint_address"]] = feats_raw
+
+    gk_by_mint: dict[str, dict[str, Any]] = {
+        r["mint_address"]: {
+            "failure_flags": set(r["failure_flags"] or []),
+            "warning_flags": set(r["warning_flags"] or []),
+        }
+        for r in gk_rows
+    }
 
     # Track copycat symbol collisions chronologically (no future leakage)
     seen_symbols: dict[str, int] = {}
@@ -368,6 +402,27 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
                     hit_2x = 1
                     break
 
+            pred_feats = static_pred_by_mint.get(mint, {})
+            gk_info = gk_by_mint.get(mint, {})
+            gk_fail = gk_info.get("failure_flags", set())
+
+            top10_val = float(cur["top_10_holder_percent"] or 0.0)
+            if top10_val <= 0.0 and "top_10_holder_pct" in pred_feats:
+                top10_val = float(pred_feats["top_10_holder_pct"] or 0.0)
+
+            mint_rev = float(pred_feats["mint_revoked"]) if "mint_revoked" in pred_feats else (
+                0.0 if "mint_not_revoked" in gk_fail else (1.0 if cur["mint_authority_revoked"] else 0.0)
+            )
+            freeze_rev = float(pred_feats["freeze_revoked"]) if "freeze_revoked" in pred_feats else (
+                0.0 if "freeze_not_revoked" in gk_fail else (1.0 if cur["freeze_authority_revoked"] else 0.0)
+            )
+            lp_ok = float(pred_feats["lp_burned_or_locked"]) if "lp_burned_or_locked" in pred_feats else (
+                0.0 if "lp_not_locked" in gk_fail else (1.0 if cur["lp_burned_or_locked"] else 0.0)
+            )
+            merged_meta = dict(meta_feats)
+            if "has_socials" in pred_feats:
+                merged_meta["has_socials"] = max(merged_meta["has_socials"], float(pred_feats["has_socials"] or 0.0))
+
             seen_sample_keys.add(sample_key)
             samples.append({
                 "mint_address": mint,
@@ -383,11 +438,11 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
                 "vol_5m_to_liq_ratio": min(20.0, vol5m / cur_liq),
                 "buys_sells_imbalance": (buys - sells) / (buys + sells + 1.0),
                 "tx_velocity_5m": min(500.0, buys + sells),
-                "top_10_holder_pct": float(cur["top_10_holder_percent"] or 0.0),
-                "mint_revoked": 1.0 if cur["mint_authority_revoked"] else 0.0,
-                "freeze_revoked": 1.0 if cur["freeze_authority_revoked"] else 0.0,
-                "lp_burned_or_locked": 1.0 if cur["lp_burned_or_locked"] else 0.0,
-                **meta_feats,
+                "top_10_holder_pct": top10_val,
+                "mint_revoked": mint_rev,
+                "freeze_revoked": freeze_rev,
+                "lp_burned_or_locked": lp_ok,
+                **merged_meta,
                 "is_rug": is_rug,
                 "is_dump_5m": is_dump_5m,
                 "is_winner_2x": hit_2x,
@@ -546,8 +601,8 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
             str(CHAMPION_PATH if promoted else challenger_path),
         )
         await conn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.exception("Failed to record shield model %s in shield_models: %s", version, exc)
 
     return {
         "status": champion_status,

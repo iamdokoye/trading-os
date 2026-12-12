@@ -10,6 +10,7 @@ import { auditToken, extractGatekeeperFlags, type GatekeeperReport } from "./gat
 import { resolveToken, type ResolvedToken } from "./parser.js";
 import {
   buildShieldFeaturesFromToken,
+  loadHistoryShieldFeatures,
   recordShieldPrediction,
   scoreWithShield,
   type ShieldScoreResult,
@@ -27,6 +28,8 @@ export interface VetAndEnqueueParams {
   resolved?: ResolvedToken;
   /** Optional pre-computed Gatekeeper report to avoid duplicate RPC + Jupiter checks. */
   audit?: GatekeeperReport;
+  /** Optional pre-computed Predictive Shield result to avoid duplicate scoring/logging. */
+  shield?: ShieldScoreResult;
   /** Snipe strategies relax the 15-minute minimum pool age gate while keeping all safety/honeypot checks. */
   allowFreshPool?: boolean;
   /** Maximum acceptable Predictive Shield p_rug probability (default 0.85, tighter for snipes). */
@@ -59,8 +62,7 @@ export async function vetAndEnqueueSignal(
   const audit: GatekeeperReport =
     params.audit ??
     (await auditToken(resolved, {
-      requireHoneypotVerified: Boolean(params.allowFreshPool),
-      requireBundleCheck: Boolean(params.allowFreshPool),
+      requireHoneypotVerified: true,
     }));
   if (!params.audit) {
     const flags = extractGatekeeperFlags(audit);
@@ -88,20 +90,24 @@ export async function vetAndEnqueueSignal(
     };
   }
 
-  const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
-  const features = buildShieldFeaturesFromToken(resolved, audit, copycatCount);
-  const shield = scoreWithShield(features, {
-    maxRugProb: params.maxRugProb ?? 0.85,
-    emergencyDumpProb: 0.88,
-    minWinner2xProb: params.minWinner2xProb,
-  });
+  let shield = params.shield;
+  if (!shield) {
+    const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
+    const history = await loadHistoryShieldFeatures(resolved.mint);
+    const features = buildShieldFeaturesFromToken(resolved, audit, copycatCount, history);
+    shield = scoreWithShield(features, {
+      maxRugProb: params.maxRugProb ?? 0.85,
+      emergencyDumpProb: 0.88,
+      minWinner2xProb: params.minWinner2xProb,
+    });
 
-  void recordShieldPrediction({
-    mintAddress: resolved.mint,
-    context: "pre_entry",
-    score: shield,
-    features,
-  });
+    void recordShieldPrediction({
+      mintAddress: resolved.mint,
+      context: "pre_entry",
+      score: shield,
+      features,
+    });
+  }
 
   if (shield.blockEntry) {
     return {

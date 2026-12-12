@@ -32,7 +32,8 @@ COPY packages/shield/models /app/packages/shield/models
 COPY packages/shield/models /app/packages/shield/models-seed
 COPY infra/schema.sql /app/infra/schema.sql
 
-RUN useradd --create-home gateway && chown -R gateway /app
+# Same UID as infra/recorder/Dockerfile: both images share the shieldmodels volume.
+RUN useradd --uid 10001 --create-home gateway && chown -R gateway /app
 USER gateway
 
 CMD ["npm", "run", "bot:tg"]
