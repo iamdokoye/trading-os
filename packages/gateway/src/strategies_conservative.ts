@@ -236,6 +236,7 @@ export function evaluateExp001Confluence(
 const smartMoneyBuffer: Array<{ wallet: string; mint: string; timestampMs: number }> = [];
 const exp001Cooldown = new Map<string, number>();
 const exp003Cooldown = new Map<string, number>();
+const exp004Cooldown = new Map<string, number>();
 
 /**
  * Scans curated smart-money wallets (`exp001_wallet_cursors`, seeded once from `watched_wallets`
@@ -295,7 +296,7 @@ export async function scanExp001Confluence(minLiquidityUsd = 50_000): Promise<nu
       score: Math.min(100, 65 + hit.count * 10),
       rationale: `EXP-001 Smart Money Confluence (${hit.count} distinct wallets in 10m)`,
       minLiquidityUsd,
-      maxRugProb: 0.80,
+      maxRugProb: 0.65,
     });
     exp001Cooldown.set(hit.mint, now + 6 * 60 * 60 * 1000);
     if (out.enqueued) emitted++;
@@ -304,10 +305,9 @@ export async function scanExp001Confluence(minLiquidityUsd = 50_000): Promise<nu
 }
 
 /**
- * Scans mature tokens (>= 4.5h of closed 15m bars, >= $50k liq) for EXP-003 Volume + Buyer Breakouts.
- * Pre-filters to currently liquid tracking tokens before aggregating 15m bars.
+ * Fetches closed 15m bars for mature liquid tokens (>= 4h old) shared by EXP-003 and EXP-004.
  */
-export async function scanExp003Breakouts(minLiquidityUsd = 50_000): Promise<number> {
+async function fetchClosed15mBarsByMint(minLiquidityUsd: number): Promise<Map<string, Bar15m[]>> {
   const res = await dbPool.query<{
     mint_address: string;
     bucket: Date;
@@ -376,8 +376,6 @@ export async function scanExp003Breakouts(minLiquidityUsd = 50_000): Promise<num
     [minLiquidityUsd]
   );
 
-  if (res.rows.length === 0) return 0;
-
   const byMint = new Map<string, Bar15m[]>();
   for (const r of res.rows) {
     const arr = byMint.get(r.mint_address) ?? [];
@@ -391,6 +389,15 @@ export async function scanExp003Breakouts(minLiquidityUsd = 50_000): Promise<num
     });
     byMint.set(r.mint_address, arr);
   }
+  return byMint;
+}
+
+/**
+ * Scans mature tokens (>= 4.5h of closed 15m bars, >= $50k liq) for EXP-003 Volume + Buyer Breakouts.
+ */
+export async function scanExp003Breakouts(minLiquidityUsd = 50_000): Promise<number> {
+  const byMint = await fetchClosed15mBarsByMint(minLiquidityUsd);
+  if (byMint.size === 0) return 0;
 
   const now = Date.now();
   let emitted = 0;
@@ -409,9 +416,42 @@ export async function scanExp003Breakouts(minLiquidityUsd = 50_000): Promise<num
       score,
       rationale: sig.reason,
       minLiquidityUsd,
-      maxRugProb: 0.80,
+      maxRugProb: 0.65,
     });
     exp003Cooldown.set(mint, now + 24 * 60 * 60 * 1000);
+    if (out.enqueued) emitted++;
+  }
+  return emitted;
+}
+
+/**
+ * Scans mature tokens (>= 4.5h of closed 15m bars, >= $35k liq) for EXP-004 Volatility Compression Breakouts.
+ */
+export async function scanExp004CompressionBreakouts(minLiquidityUsd = 35_000): Promise<number> {
+  const byMint = await fetchClosed15mBarsByMint(minLiquidityUsd);
+  if (byMint.size === 0) return 0;
+
+  const now = Date.now();
+  let emitted = 0;
+  for (const [mint, bars] of byMint.entries()) {
+    if ((exp004Cooldown.get(mint) ?? 0) > now) continue;
+    const latest = bars[bars.length - 1];
+    if (!latest || latest.liquidity < minLiquidityUsd) continue;
+
+    const sig = evaluateCompressionBreakout(bars);
+    if (!sig.triggered) continue;
+
+    const score = Math.min(100, Math.round(65 + sig.volMultiple * 4 + sig.buyerMultiple * 4));
+    const out = await vetAndEnqueueSignal({
+      mint,
+      strategy: "exp-004",
+      score,
+      rationale: sig.reason,
+      minLiquidityUsd,
+      maxRugProb: 0.65,
+      minWinner2xProb: 0.16,
+    });
+    exp004Cooldown.set(mint, now + 24 * 60 * 60 * 1000);
     if (out.enqueued) emitted++;
   }
   return emitted;

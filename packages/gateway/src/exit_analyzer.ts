@@ -103,8 +103,8 @@ export function evaluateExitDecision(
       : Math.max(config.hardStopPct, 18)
     : config.hardStopPct;
 
-  const tp1TargetPct = isSnipe ? 60 : config.tp1GainPct;
-  const tp2TargetPct = isSnipe ? 150 : config.tp2GainPct;
+  const tp1TargetPct = isSnipe ? 30 : config.tp1GainPct;
+  const tp2TargetPct = isSnipe ? 100 : config.tp2GainPct;
 
   // Compute dynamic stop-loss price floor
   let activeStopPriceUsd = pos.entryPriceUsd * (1 - initialHardStopPct / 100);
@@ -179,7 +179,14 @@ export function evaluateExitDecision(
   }
 
   // ── LAYER 1B: PREDICTIVE SHIELD EARLY DUMP / RUG ESCAPE ──
-  if (tick.shieldScore?.emergencyExit) {
+  // Require either extreme rug risk (pRug >= 0.92) or market weakness confirmation so healthy
+  // high-velocity runners aren't panic-sold solely because high volume raises pDump5m.
+  const dumpConfirmed =
+    tick.shieldScore &&
+    (tick.shieldScore.pRug >= 0.92 ||
+      (tick.shieldScore.emergencyExit &&
+        (gainPct < 10 || tick.sells5m > tick.buys5m || drawdownFromPeakPct >= 5)));
+  if (dumpConfirmed && tick.shieldScore) {
     return {
       ...base,
       action: "PREDICTIVE_DUMP_EXIT",

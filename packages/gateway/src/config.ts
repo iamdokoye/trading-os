@@ -38,7 +38,7 @@ export const config = {
   telegramAllowedChatIds: allowedChatIds,
 
   // Experiment cohort stamped on every new position. Bump (e.g. v2) whenever exit/pricing logic changes.
-  cohort: process.env.COHORT || "v2",
+  cohort: process.env.COHORT || "v3",
 
   // Mini app dashboard (Telegram requires a public HTTPS URL, e.g. a Cloudflare/ngrok tunnel locally)
   dashboardHost: process.env.DASHBOARD_HOST || "127.0.0.1",
@@ -80,7 +80,8 @@ export const config = {
   maxHoldMinutes: Number(process.env.MAX_HOLD_MINUTES || "360"), // 6h EXP-002 primary horizon
   watcherPollMs: Number(process.env.WATCHER_POLL_MS || "2000"),  // 2s live position monitoring
   // Pricing / timing integrity
-  jupiterMarkMs: Number(process.env.JUPITER_MARK_MS || "5000"),         // min interval between Jupiter mark quotes per position
+  jupiterMarkMs: Number(process.env.JUPITER_MARK_MS || "2000"),         // refresh Jupiter mark every 2s watcher tick
   watcherGapSec: Number(process.env.WATCHER_GAP_SEC || "45"),           // gap between watcher ticks that triggers snapshot replay (sleep/stall)
-  vetScanMs: Number(process.env.VET_SCAN_MS || "60000"),         // 60s EXP-002 signal scanner
+  vetScanMs: Number(process.env.VET_SCAN_MS || "60000"),         // 60s conservative signal scanner
+  exp002Enabled: process.env.EXP002_ENABLED === "true",          // paused by default after Control 1W/15L (-44.7%) failure per PROTOCOL.md
 } as const;

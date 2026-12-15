@@ -26,7 +26,7 @@ class RecorderConfig:
 
     # Snapshot cadence & horizon (15s resolution captures intra-minute peaks & true 5m bars for EXP-002)
     snapshot_interval_seconds: int = int(os.getenv("SNAPSHOT_INTERVAL_SECONDS", "15"))
-    tracking_duration_hours: int = int(os.getenv("TRACKING_DURATION_HOURS", "6"))
+    tracking_duration_hours: int = int(os.getenv("TRACKING_DURATION_HOURS", "24"))
 
     # Gatekeeper calibrated threshold (calibrated from EXP-002 migration cohort: ~$12k–$15k graduation depth)
     min_liquidity_usd: float = float(os.getenv("MIN_LIQUIDITY_USD", "12000.0"))

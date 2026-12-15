@@ -346,7 +346,7 @@ function renderOverview(d) {
         el("span", { class: "sym", textContent: name }),
         el("span", { class: "pill " + status, textContent: status.toUpperCase() })),
       el("div", { class: "meta", textContent: role }),
-      ...lines.map((l) => el("div", { class: "meta", textContent: l })));
+      ...lines.map((l) => typeof l === "string" ? el("div", { class: "meta", textContent: l }) : el("div", { class: "meta" }, l)));
 
   const rs = b.exec.riskState;
   const riskLine = rs

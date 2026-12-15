@@ -149,6 +149,19 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   assert.equal(forcedDump.action, "PREDICTIVE_DUMP_EXIT");
   assert.equal(forcedDump.closesPosition, true);
 
+  // Healthy winning runner (+25%, net buyers) must NOT panic-exit on pDump5m alone unless pRug >= 0.92
+  const healthyRunner = evaluateExitDecision(pos, {
+    priceUsd: 1.25,
+    liquidityUsd: 35000,
+    volume5mUsd: 20000,
+    buys5m: 30,
+    sells5m: 10,
+    priceChange5mPct: 18,
+    observedAt: new Date(),
+    shieldScore: { ...shield, pRug: 0.45, emergencyExit: true, pDump5m: 0.91, reasons: ["imminent_dump_prob(91.0%)"] },
+  });
+  assert.equal(healthyRunner.action, "HOLD");
+
   // Mixed-script homoglyph ("SОL") triggers spoof; legitimate CJK/accented ticker does not
   assert.equal(extractTokenTextSignals("SОL", "Fake Sol", false).has_unicode_spoof, 1);
   assert.equal(extractTokenTextSignals("NEKO猫", "Café Cat", true).has_unicode_spoof, 0);
@@ -215,7 +228,7 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     symbol: "SNIP",
     name: "Snipe Token",
     priceUsd: 0.001,
-    liquidityUsd: 22_000,
+    liquidityUsd: 28_000,
     fdvUsd: 150_000,
     volume1hUsd: 80_000,
     pairCreatedAt: new Date(),
@@ -235,12 +248,12 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   assert.equal(vel.eligible, true);
   assert.ok(vel.dynamicJitoTipSol >= 0.0005 && vel.dynamicJitoTipSol <= 0.0012);
 
-  // Rejects thin <$18k pools, low <20 buy count, and vertical >120% chases
-  assert.equal(evaluateSnipeVelocity({ ...tok, liquidityUsd: 14_000 }).eligible, false);
+  // Rejects thin <$25k pools, low <30 buy count, and vertical >120% chases
+  assert.equal(evaluateSnipeVelocity({ ...tok, liquidityUsd: 20_000 }).eligible, false);
   assert.equal(
     evaluateSnipeVelocity({
       ...tok,
-      rawPair: { ...tok.rawPair!, txns: { m5: { buys: 12, sells: 3 } } },
+      rawPair: { ...tok.rawPair!, txns: { m5: { buys: 22, sells: 5 } } },
     }).eligible,
     false
   );

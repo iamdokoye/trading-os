@@ -23,7 +23,11 @@ import {
 } from "./db.js";
 import { resolveToken } from "./parser.js";
 import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
-import { scanExp001Confluence, scanExp003Breakouts } from "./strategies_conservative.js";
+import {
+  scanExp001Confluence,
+  scanExp003Breakouts,
+  scanExp004CompressionBreakouts,
+} from "./strategies_conservative.js";
 import {
   buildShieldFeaturesFromToken,
   loadHistoryShieldFeatures,
@@ -352,9 +356,12 @@ async function runScannerLoop(stopSignal: { stopped: boolean }): Promise<void> {
   while (!stopSignal.stopped) {
     void redis.set("hb:bot2:vet", new Date().toISOString(), "EX", 180).catch(() => {});
     try {
-      await scanExp002Candidates();
+      if (config.exp002Enabled) {
+        await scanExp002Candidates();
+      }
       await scanExp001Confluence();
       await scanExp003Breakouts();
+      await scanExp004CompressionBreakouts();
     } catch (err) {
       console.error("[bot-2] Strategy scanner error:", (err as Error).message);
     }
@@ -364,7 +371,7 @@ async function runScannerLoop(stopSignal: { stopped: boolean }): Promise<void> {
 
 async function main(): Promise<void> {
   console.log(
-    `[bot-2] Starting Vetting & EXP-002 Ranker Worker (scan=${config.vetScanMs / 1000}s, minLiq=$${config.minLiquidityUsd})...`
+    `[bot-2] Starting Vetting & Conservative Strategy Worker (scan=${config.vetScanMs / 1000}s, minLiq=$${config.minLiquidityUsd}, exp002=${config.exp002Enabled})...`
   );
   await ensureSchema();
   const stopSignal = { stopped: false };

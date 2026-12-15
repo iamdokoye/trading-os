@@ -8,8 +8,8 @@
  *      1. Mint & freeze authority revoked
  *      2. Zero dangerous Token-2022 extensions (transferHook, permanentDelegate, frozen, >5% fee)
  *      3. Round-trip Jupiter buy->sell honeypot check passing
- *      4. Predictive Shield pRug < 0.60, pWinner2x >= 0.16 & zero Unicode spoof
- *      5. Strong early buy-flow imbalance (liq >= $18k, buys >= 20, buys/sells >= 1.5x)
+ *      4. Predictive Shield pRug < 0.48, pWinner2x >= 0.22 & zero Unicode spoof
+ *      5. Strong early buy-flow imbalance (liq >= $25k, buys >= 30, buys/sells >= 1.8x)
  *  - Scales Jito priority tip dynamically based on Predictive Shield pWinner2x.
  *  - Routes to `queue:exec` under `snipe_migration` where `@trading-os/risk` clamps
  *    allocation to the micro-risk snipe sleeve (<= 0.5% equity / <= 0.15 SOL, max 3 slots).
@@ -34,9 +34,9 @@ import {
 } from "./shield.js";
 import { vetAndEnqueueSignal } from "./strategy_common.js";
 
-export const SNIPE_MIN_LIQUIDITY_USD = 18_000;
-export const SNIPE_MAX_RUG_PROB = 0.60;
-export const SNIPE_MIN_WINNER_2X_PROB = 0.16;
+export const SNIPE_MIN_LIQUIDITY_USD = 25_000;
+export const SNIPE_MAX_RUG_PROB = 0.48;
+export const SNIPE_MIN_WINNER_2X_PROB = 0.22;
 
 export interface SnipeEligibility {
   eligible: boolean;
@@ -60,12 +60,12 @@ export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
   if (liq < SNIPE_MIN_LIQUIDITY_USD) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Liquidity $${Math.round(liq)} < $${SNIPE_MIN_LIQUIDITY_USD.toLocaleString("en-US")} snipe floor` };
   }
-  if (buys5m < 20) {
-    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Low 5m buy velocity (${buys5m} < 20)` };
+  if (buys5m < 30) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Low 5m buy velocity (${buys5m} < 30)` };
   }
   const ratio = buys5m / Math.max(1, sells5m);
-  if (ratio < 1.5) {
-    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Buy/sell ratio ${ratio.toFixed(2)} < 1.50` };
+  if (ratio < 1.8) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Buy/sell ratio ${ratio.toFixed(2)} < 1.80` };
   }
   if (priceChange5m < -15) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Already dumping (${priceChange5m.toFixed(1)}% in 5m)` };
