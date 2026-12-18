@@ -18,6 +18,12 @@ import {
 } from "./strategies_conservative.js";
 import { evaluateSnipeVelocity } from "./worker-snipe.js";
 import { checkEntryDrift } from "./exit_pricing.js";
+import {
+  normalizeDataset,
+  normalizeFormat,
+  parseExportWindow,
+  serializeRows,
+} from "./export.js";
 import type { ResolvedToken } from "./parser.js";
 
 function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
@@ -492,6 +498,74 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   assert.equal(h.price_drawdown_peak_pct, 25);
   assert.equal(computeHistoryFeatures([bar(0, 1, 20_000)], now), null);
   assert.equal(computeHistoryFeatures([], now), null);
+}
+
+// Data export: dataset/format validation, window parsing (days/weeks/custom), and CSV/JSON/JSONL/TSV serialization
+{
+  assert.equal(normalizeDataset("trades"), "positions");
+  assert.equal(normalizeDataset("fills"), "fills");
+  assert.equal(normalizeDataset("gatekeeper"), "audits");
+  assert.throws(() => normalizeDataset("bogus"), /Unknown dataset/);
+
+  assert.equal(normalizeFormat("csv"), "csv");
+  assert.equal(normalizeFormat("jsonl"), "jsonl");
+  assert.throws(() => normalizeFormat("xml"), /Unknown format/);
+
+  const ref = new Date("2026-12-18T12:00:00.000Z");
+  const w2 = parseExportWindow("2w", null, null, ref);
+  assert.equal(w2.label, "2w");
+  assert.equal(w2.since?.toISOString(), "2026-12-04T12:00:00.000Z");
+
+  const d3 = parseExportWindow("3d", null, null, ref);
+  assert.equal(d3.since?.toISOString(), "2026-12-15T12:00:00.000Z");
+
+  const allWin = parseExportWindow("all", null, null, ref);
+  assert.equal(allWin.since, null);
+  assert.equal(allWin.until, null);
+
+  const custom = parseExportWindow(null, "2026-12-01", "2026-12-10", ref);
+  assert.equal(custom.since?.toISOString(), "2026-12-01T00:00:00.000Z");
+  assert.equal(custom.until?.toISOString(), "2026-12-10T23:59:59.999Z");
+  assert.throws(() => parseExportWindow(null, "2026-12-12", "2026-12-10", ref), /before/);
+
+  const rows = [
+    { id: 1, symbol: "=CMD|'/C calc'!A0", pnl_sol: -0.025, notes: 'a, "b"\nc' },
+    { id: 2, symbol: "BONK", pnl_sol: 0.14, notes: null },
+  ];
+  const csv = serializeRows(rows, ["id", "symbol", "pnl_sol", "notes"], "csv", {
+    dataset: "positions",
+    window: "7d",
+    cohort: "v3",
+  });
+  assert.equal(csv.ext, "csv");
+  assert.ok(csv.body.startsWith("id,symbol,pnl_sol,notes\n"));
+  assert.ok(csv.body.includes("'=CMD")); // formula neutralized
+  assert.ok(csv.body.includes(",-0.025,")); // negative number stays unquoted numeric
+  assert.ok(csv.body.includes('"a, ""b""\nc"')); // RFC 4180 quoting
+
+  const jsonl = serializeRows(rows, ["id", "symbol", "pnl_sol"], "jsonl", {
+    dataset: "positions",
+    window: "7d",
+    cohort: "v3",
+  });
+  assert.equal(jsonl.body.trim().split("\n").length, 2);
+
+  const jsonOut = serializeRows(rows, ["id", "symbol", "pnl_sol"], "json", {
+    dataset: "positions",
+    window: "7d",
+    cohort: "v3",
+  });
+  const parsedJson = JSON.parse(jsonOut.body) as { count: number; dataset: string; rows: unknown[] };
+  assert.equal(parsedJson.count, 2);
+  assert.equal(parsedJson.dataset, "positions");
+  assert.equal(parsedJson.rows.length, 2);
+
+  const tsv = serializeRows(rows, ["id", "symbol", "pnl_sol"], "tsv", {
+    dataset: "positions",
+    window: "7d",
+    cohort: "v3",
+  });
+  assert.ok(tsv.body.startsWith("id\tsymbol\tpnl_sol\n"));
 }
 
 console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

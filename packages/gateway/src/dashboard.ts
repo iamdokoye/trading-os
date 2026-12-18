@@ -22,6 +22,7 @@ import {
   type ClosedTrade,
 } from "./db.js";
 import { summarizeClosedTrades } from "./journal.js";
+import { runDataExport } from "./export.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PAGE_PATH = path.join(__dirname, "dashboard.html");
@@ -982,6 +983,37 @@ export function startDashboard(): http.Server {
       } catch (err) {
         console.warn("[dashboard] snapshot failed:", (err as Error).message);
         send(res, 500, JSON.stringify({ error: "internal" }), "application/json");
+      }
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/export") {
+      const authRes = authenticateDashboardRequest(req.headers.authorization || "");
+      if (!authRes.ok) {
+        send(res, 401, JSON.stringify({ error: "unauthorized" }), "application/json");
+        return;
+      }
+      try {
+        const exported = await runDataExport({
+          dataset: url.searchParams.get("dataset"),
+          format: url.searchParams.get("format"),
+          window: url.searchParams.get("window"),
+          from: url.searchParams.get("from"),
+          to: url.searchParams.get("to"),
+          cohort: url.searchParams.get("cohort"),
+        });
+        res.writeHead(200, {
+          "Content-Type": exported.contentType,
+          "Content-Disposition": `attachment; filename="${exported.filename}"`,
+          "X-Export-Count": String(exported.count),
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(exported.body);
+      } catch (err) {
+        const msg = (err as Error).message;
+        const isClientErr = /Unknown |Invalid |must be/.test(msg);
+        send(res, isClientErr ? 400 : 500, JSON.stringify({ error: msg }), "application/json");
       }
       return;
     }

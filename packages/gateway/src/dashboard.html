@@ -38,10 +38,11 @@
   h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--hint); margin: 22px 0 8px; }
   .sub { color: var(--hint); font-size: 12px; }
   .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  select, input[type="password"] {
+  select, input[type="password"], input[type="date"] {
     padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px;
     background: var(--card); color: var(--fg); font: inherit;
   }
+  .exportBar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
   .nav { display: flex; gap: 6px; margin: 14px 0 8px; flex-wrap: wrap; }
   .nav button, .tabs button {
     padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px;
@@ -102,6 +103,7 @@
     </div>
     <div class="controls">
       <select id="cohort" aria-label="Cohort"></select>
+      <button id="exportToggleBtn" class="btn">Export</button>
       <button id="pauseBtn" class="btn">Pause</button>
       <button id="lockBtn" class="btn hidden">Lock</button>
     </div>
@@ -120,6 +122,50 @@
   </div>
 
   <div id="app" class="hidden">
+    <div id="exportPanel" class="card hidden" style="margin-bottom:12px">
+      <div class="row">
+        <span class="sym">Export Data</span>
+        <span class="sub">CSV, JSON, JSONL, or TSV by days, weeks, or custom date range (Telegram: <code>/export</code>)</span>
+      </div>
+      <div class="exportBar">
+        <select id="expDataset" aria-label="Export dataset">
+          <option value="positions">Trades (Positions)</option>
+          <option value="fills">Paper Fills &amp; Latency</option>
+          <option value="events">Position Lifecycle Events</option>
+          <option value="audits">Gatekeeper Audits</option>
+          <option value="predictions">Shield Predictions</option>
+          <option value="snapshots">Token Snapshots (max 50k)</option>
+          <option value="risk">Risk Engine Events</option>
+        </select>
+        <select id="expWindow" aria-label="Export time range">
+          <option value="24h">Last 24 hours (1d)</option>
+          <option value="3d">Last 3 days</option>
+          <option value="7d" selected>Last 1 week (7d)</option>
+          <option value="14d">Last 2 weeks (14d)</option>
+          <option value="30d">Last 30 days</option>
+          <option value="90d">Last 90 days</option>
+          <option value="all">All time</option>
+          <option value="custom">Custom dates…</option>
+        </select>
+        <span id="expCustomDates" class="hidden" style="display:inline-flex;gap:6px;align-items:center">
+          <input id="expFrom" type="date" aria-label="From date">
+          <span class="sub">to</span>
+          <input id="expTo" type="date" aria-label="To date">
+        </span>
+        <select id="expCohort" aria-label="Export cohort scope">
+          <option value="selected">Active cohort</option>
+          <option value="all">All cohorts</option>
+        </select>
+        <select id="expFormat" aria-label="Export format">
+          <option value="csv">CSV (.csv)</option>
+          <option value="json">JSON (.json)</option>
+          <option value="jsonl">JSONL (.jsonl)</option>
+          <option value="tsv">TSV (.tsv)</option>
+        </select>
+        <button id="expDownloadBtn" class="btn primary">Download</button>
+      </div>
+    </div>
+
     <div class="nav" id="mainNav">
       <button data-view="overview" class="on">Overview</button>
       <button data-view="positions">Positions &amp; PnL</button>
@@ -300,6 +346,73 @@ $("pauseBtn").addEventListener("click", () => {
 });
 
 $("cohort").addEventListener("change", (e) => { selectedCohort = e.target.value; restartStream(); });
+$("exportToggleBtn").addEventListener("click", () => {
+  const p = $("exportPanel");
+  const open = p.classList.toggle("hidden");
+  $("exportToggleBtn").classList.toggle("primary", !open);
+});
+$("expWindow").addEventListener("change", () => {
+  const isCustom = $("expWindow").value === "custom";
+  $("expCustomDates").classList.toggle("hidden", !isCustom);
+  $("expCustomDates").style.display = isCustom ? "inline-flex" : "none";
+});
+$("expCustomDates").style.display = "none";
+$("expDownloadBtn").addEventListener("click", async () => {
+  const authHeader = getAuthHeader();
+  if (!authHeader) return;
+  const dataset = $("expDataset").value;
+  const win = $("expWindow").value;
+  const format = $("expFormat").value;
+  const cohortScope = $("expCohort").value === "all"
+    ? "all"
+    : (selectedCohort || (lastData && lastData.cohort) || "all");
+  const q = new URLSearchParams({ dataset, format, cohort: cohortScope });
+  if (win === "custom") {
+    const f = $("expFrom").value;
+    const t = $("expTo").value;
+    if (!f && !t) {
+      $("toast").className = "toast err";
+      $("toast").textContent = "Select at least a 'from' or 'to' date.";
+      return;
+    }
+    if (f) q.set("from", f);
+    if (t) q.set("to", t);
+  } else {
+    q.set("window", win);
+  }
+
+  const btn = $("expDownloadBtn");
+  btn.disabled = true;
+  btn.textContent = "Exporting…";
+  try {
+    const r = await fetch("/api/export?" + q.toString(), { headers: { Authorization: authHeader } });
+    if (!r.ok) {
+      const errBody = await r.json().catch(() => ({}));
+      throw new Error(errBody.error || ("Export failed (" + r.status + ")"));
+    }
+    const blob = await r.blob();
+    const disp = r.headers.get("Content-Disposition") || "";
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : `trading-os_${dataset}.${format}`;
+    const count = r.headers.get("X-Export-Count") || "?";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    $("toast").className = "toast";
+    $("toast").textContent = `Downloaded ${filename} (${count} rows)`;
+  } catch (e) {
+    $("toast").className = "toast err";
+    $("toast").textContent = e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Download";
+  }
+});
 $("mainNav").addEventListener("click", (e) => {
   const v = e.target.dataset && e.target.dataset.view;
   if (!v) return;

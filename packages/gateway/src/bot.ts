@@ -44,6 +44,7 @@ import { evaluateExitDecision, type OpenPositionState } from "./exit_analyzer.js
 import { getJupiterBuyQuote } from "./jito.js";
 import { generateTradeJournalHtml } from "./journal.js";
 import { startDashboard } from "./dashboard.js";
+import { runDataExport } from "./export.js";
 import { getConfiguredWalletAddress } from "./wallet.js";
 import { buildTokenKeyboard, formatTokenCard } from "./tg/card.js";
 import { renderPriceChartPng, type ChartPoint } from "./tg/chart.js";
@@ -797,7 +798,8 @@ bot.command("help", async (ctx) => {
       "/watch · /watchlist · /copy — alerts and wallet tracking",
       "",
       "<b>Account</b>",
-      "/wallet · /pnl · /history · /journal <code>[days]</code> · /settings · /status · /dash",
+      "/wallet · /pnl · /history · /journal <code>[days]</code> · /export <code>[dataset] [window] [fmt]</code>",
+      "/settings · /status · /dash",
       "/panic — liquidate all non-control positions",
     ].join("\n"),
     HTML
@@ -827,6 +829,58 @@ bot.command("journal", async (ctx) => {
   const html = await generateTradeJournalHtml(trades, config.executionMode, days);
   const out = prepare(html);
   await ctx.reply(out.text, out.extra);
+});
+bot.command("export", async (ctx) => {
+  const tokens = (ctx.match || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens[0] === "help" || tokens[0] === "?") {
+    await ctx.reply(
+      [
+        "<b>Export Data</b>",
+        "Usage: <code>/export [dataset] [window] [format] [cohort]</code>",
+        "• <b>Datasets:</b> <code>positions</code> (default), <code>fills</code>, <code>events</code>, <code>audits</code>, <code>predictions</code>, <code>snapshots</code>, <code>risk</code>",
+        "• <b>Windows:</b> <code>24h</code>, <code>1d</code>, <code>3d</code>, <code>7d</code> (default), <code>2w</code>, <code>30d</code>, <code>90d</code>, <code>all</code>",
+        "• <b>Formats:</b> <code>csv</code> (default), <code>tsv</code>, <code>json</code>, <code>jsonl</code>",
+        "• <b>Example:</b> <code>/export fills 2w csv</code> · <code>/export audits 3d jsonl</code>",
+      ].join("\n"),
+      HTML
+    );
+    return;
+  }
+
+  let dataset = "positions";
+  let win = "7d";
+  let format = "csv";
+  let cohort = "all";
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (/^(csv|tsv|json|jsonl)$/.test(low)) format = low;
+    else if (/^(all|full|ever|\d+[hdwmy])$/.test(low)) win = low;
+    else if (/^(positions|trades|fills|events|audits|gatekeeper|predictions|shield|snapshots|risk)$/.test(low)) {
+      dataset = low;
+    } else if (/^cohort:(.+)$/.test(low)) {
+      cohort = tok.slice(7);
+    } else if (/^v\d+/.test(low)) {
+      cohort = tok;
+    } else {
+      await ctx.reply(
+        `❌ Unrecognized export option <code>${esc(tok)}</code>. Run <code>/export help</code> for usage.`,
+        HTML
+      );
+      return;
+    }
+  }
+
+  try {
+    const exported = await runDataExport({ dataset, window: win, format, cohort });
+    await ctx.replyWithDocument(new InputFile(Buffer.from(exported.body, "utf8"), exported.filename), {
+      caption: `📦 ${exported.dataset} · window=${exported.window} · cohort=${exported.cohort} · ${exported.count} row(s)`,
+    });
+  } catch (err) {
+    await ctx.reply(`❌ Export failed: <code>${esc((err as Error).message)}</code>`, HTML);
+  }
 });
 bot.command("chart", async (ctx) => {
   const raw = (ctx.match || "").trim();
