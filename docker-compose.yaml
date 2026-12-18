@@ -35,7 +35,7 @@ x-common-env: &common-env
 
 x-gateway-env: &gateway-env
   <<: *common-env
-  COHORT: ${COHORT:-v3}
+  COHORT: ${COHORT:-v4}
   EXECUTION_MODE: ${EXECUTION_MODE:-paper}
   BURNER_PRIVATE_KEY: ${BURNER_PRIVATE_KEY:-}
   WALLET_ADDRESS: ${WALLET_ADDRESS:-}

@@ -38,7 +38,7 @@ export const config = {
   telegramAllowedChatIds: allowedChatIds,
 
   // Experiment cohort stamped on every new position. Bump (e.g. v2) whenever exit/pricing logic changes.
-  cohort: process.env.COHORT || "v3",
+  cohort: process.env.COHORT || "v4",
 
   // Mini app dashboard (Telegram requires a public HTTPS URL, e.g. a Cloudflare/ngrok tunnel locally)
   dashboardHost: process.env.DASHBOARD_HOST || "127.0.0.1",

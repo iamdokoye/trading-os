@@ -51,6 +51,7 @@ import {
   executeSellOrder,
   getJupiterSellQuote,
   getLiveSolUsdPrice,
+  verifyBuyRoundTripSpread,
   type ExecutionOverrides,
 } from "./jito.js";
 import {
@@ -629,11 +630,12 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
   const cpImpactPct = computeConstantProductImpactPct(approvedSol * solUsd, execLiquidityUsd);
 
   if (job.strategy !== "manual_tg") {
+    const isSnipeEntry = classifySleeve(job.strategy) === "snipe";
     const errMsg = checkEntryDrift({
       queuedPriceUsd: job.priceUsd,
       queuedLiquidityUsd: job.liquidityUsd,
       live: liveEntryTick,
-      maxChasePct: maxImpactPct,
+      maxChasePct: isSnipeEntry ? Math.max(maxImpactPct, 5.0) : maxImpactPct,
       maxDropPct: config.maxQueueDropPct,
       maxLiquidityDropPct: config.liqDrainSingleTickPct,
       minSafeLiquidityUsd: config.minSafeLiquidityUsd,
@@ -653,9 +655,26 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
     }
   }
 
+  // Guard real pool depth (CP impact) before buying, then let Jupiter verify high USD-oracle tags via SOL round-trip spread
+  if (cpImpactPct > maxImpactPct) {
+    const errMsg = `Pool depth impact ${cpImpactPct.toFixed(2)}% exceeds limit (${maxImpactPct.toFixed(2)}%) on $${Math.round(execLiquidityUsd).toLocaleString("en-US")} pool.`;
+    await abortBuyEntry({
+      job,
+      approvedSol,
+      execPriceUsd,
+      execLiquidityUsd,
+      jupiterImpactPct: null,
+      cpImpactPct,
+      errMsg,
+    });
+    console.warn(`[bot-3] Depth-slippage abort for ${job.symbol}: ${errMsg}`);
+    return;
+  }
+
   const fill = await executeBuyOrder(job.mint, approvedSol, {
     slippageBps: approvedSlippageBps,
     jitoTipSol: job.jitoTipSol,
+    verifyRoundTripWhenOracleHigh: true,
   });
 
   if (!fill.ok) {
@@ -674,56 +693,30 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
     return;
   }
 
-  // Also enforce constant-product depth slippage cap when Jupiter quote reads 0%
-  const worstImpactPct = Math.max(fill.priceImpactPct, cpImpactPct);
-  if (worstImpactPct > maxImpactPct) {
-    const errMsg = `Depth impact ${worstImpactPct.toFixed(2)}% (CP=${cpImpactPct.toFixed(2)}%, Jup=${fill.priceImpactPct.toFixed(2)}%) exceeds limit (${maxImpactPct.toFixed(2)}%).`;
-    await abortBuyEntry({
-      job,
+  // Verify actual round-trip exit spread on paper fills if not already checked inside executeBuyOrder
+  if (
+    fill.mode === "paper" &&
+    job.strategy !== "manual_tg" &&
+    fill.roundTripLossPct === undefined
+  ) {
+    const rt = await verifyBuyRoundTripSpread(
+      job.mint,
       approvedSol,
-      execPriceUsd,
-      execLiquidityUsd,
-      jupiterImpactPct: fill.priceImpactPct,
-      cpImpactPct,
-      errMsg,
-    });
-    console.warn(`[bot-3] Depth-slippage abort for ${job.symbol}: ${errMsg}`);
-    return;
-  }
-
-  // Verify actual round-trip exit liquidity on paper fills before opening so high-spread routes never enter
-  if (fill.mode === "paper" && job.strategy !== "manual_tg" && fill.estimatedTokensOut && BigInt(fill.estimatedTokensOut) > 0n) {
-    try {
-      const revQuote = await getJupiterSellQuote(job.mint, fill.estimatedTokensOut, approvedSlippageBps);
-      const revSol = Number(revQuote.outAmount || 0) / LAMPORTS_PER_SOL;
-      const rtLossPct = approvedSol > 0 ? ((approvedSol - revSol) / approvedSol) * 100 : 100;
-      const revImpactPct = Number(revQuote.priceImpactPct || 0) * 100;
-      if (rtLossPct > config.maxRoundTripLossPct || revImpactPct > maxImpactPct * 1.5) {
-        const errMsg = `Round-trip spread ${rtLossPct.toFixed(2)}% / sell impact ${revImpactPct.toFixed(2)}% exceeds safety cap (${config.maxRoundTripLossPct}%).`;
-        await abortBuyEntry({
-          job,
-          approvedSol,
-          execPriceUsd,
-          execLiquidityUsd,
-          jupiterImpactPct: Math.max(fill.priceImpactPct, revImpactPct),
-          cpImpactPct,
-          errMsg,
-        });
-        console.warn(`[bot-3] Spread abort for ${job.symbol}: ${errMsg}`);
-        return;
-      }
-    } catch {
-      const errMsg = "Reverse sell quote unavailable at entry; aborting paper fill.";
+      fill.estimatedTokensOut,
+      approvedSlippageBps
+    );
+    if (!rt.ok) {
+      const errMsg = rt.error || `Round-trip spread check failed.`;
       await abortBuyEntry({
         job,
         approvedSol,
         execPriceUsd,
         execLiquidityUsd,
-        jupiterImpactPct: fill.priceImpactPct,
+        jupiterImpactPct: Math.max(fill.priceImpactPct, rt.reverseImpactPct),
         cpImpactPct,
         errMsg,
       });
-      console.warn(`[bot-3] ${errMsg} (${job.symbol})`);
+      console.warn(`[bot-3] Spread abort for ${job.symbol}: ${errMsg}`);
       return;
     }
   }

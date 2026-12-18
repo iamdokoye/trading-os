@@ -76,13 +76,27 @@ function inspectToken2022Extensions(extensions: ParsedMintExtension[] | undefine
   return dangerous;
 }
 
-async function checkOnChainMint(mintPubkey: PublicKey): Promise<{
-  mintAuthorityRevoked: boolean | null;
-  freezeAuthorityRevoked: boolean | null;
-  tokenProgram: "spl-token" | "token-2022" | "unknown";
-  dangerousExtensions: string[];
-  supply: number | null;
-}> {
+interface CachedMintCheck {
+  expiresAt: number;
+  value: {
+    mintAuthorityRevoked: boolean | null;
+    freezeAuthorityRevoked: boolean | null;
+    tokenProgram: "spl-token" | "token-2022" | "unknown";
+    dangerousExtensions: string[];
+    supply: number | null;
+  };
+}
+
+// Once both authorities are revoked and no dangerous extensions exist, mint state is immutable.
+const revokedMintCache = new Map<string, CachedMintCheck>();
+const MINT_CACHE_TTL_MS = 30 * 60 * 1000;
+
+async function checkOnChainMint(mintPubkey: PublicKey): Promise<CachedMintCheck["value"]> {
+  const key = mintPubkey.toBase58();
+  const cached = revokedMintCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
   try {
     const info = await solanaConnection.getParsedAccountInfo(mintPubkey);
     const owner = info.value?.owner?.toBase58() || "";
@@ -116,13 +130,27 @@ async function checkOnChainMint(mintPubkey: PublicKey): Promise<{
         ? inspectToken2022Extensions(parsed.extensions as ParsedMintExtension[] | undefined)
         : [];
 
-    return {
+    const result: CachedMintCheck["value"] = {
       mintAuthorityRevoked: parsed.mintAuthority === null,
       freezeAuthorityRevoked: parsed.freezeAuthority === null,
       tokenProgram,
       dangerousExtensions,
       supply: uiSupply,
     };
+    if (
+      result.mintAuthorityRevoked === true &&
+      result.freezeAuthorityRevoked === true &&
+      result.dangerousExtensions.length === 0
+    ) {
+      if (revokedMintCache.size > 2000) {
+        const now = Date.now();
+        for (const [k, v] of revokedMintCache.entries()) {
+          if (v.expiresAt <= now) revokedMintCache.delete(k);
+        }
+      }
+      revokedMintCache.set(key, { expiresAt: Date.now() + MINT_CACHE_TTL_MS, value: result });
+    }
+    return result;
   } catch {
     return {
       mintAuthorityRevoked: null,
@@ -185,8 +213,6 @@ export async function simulateRoundTrip(
 
     const probeLamports = probeSol * 1_000_000_000;
     const roundTripLossPct = Number((((probeLamports - backLamports) / probeLamports) * 100).toFixed(2));
-    const sellImpactPct = Number(sellQuote.priceImpactPct || 0) * 100;
-    const maxSingleSideImpactPct = (config.maxSlippageBps / 100) * 1.5;
     if (roundTripLossPct > config.maxRoundTripLossPct) {
       return {
         status: "high_tax",
@@ -194,15 +220,6 @@ export async function simulateRoundTrip(
         sellOk: true,
         roundTripLossPct,
         reason: `Round-trip loss ${roundTripLossPct}% exceeds ${config.maxRoundTripLossPct}% safety cap (hidden tax / illiquid route).`,
-      };
-    }
-    if (sellImpactPct > maxSingleSideImpactPct) {
-      return {
-        status: "high_tax",
-        buyOk: true,
-        sellOk: true,
-        roundTripLossPct,
-        reason: `Reverse sell impact ${sellImpactPct.toFixed(2)}% exceeds ${maxSingleSideImpactPct.toFixed(2)}% safety cap (illiquid exit route).`,
       };
     }
 
@@ -278,7 +295,7 @@ async function checkTop10Concentration(
 async function fetchRugCheck(mint: string): Promise<RugCheckSummary> {
   try {
     const resp = await fetch(`https://api.rugcheck.xyz/v1/tokens/${mint}/report/summary`, {
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(1800),
       headers: { Accept: "application/json" },
     });
     if (resp.status === 404) {
@@ -373,14 +390,14 @@ export async function auditToken(
 
   // Run all on-chain RPC, RugCheck, bundle forensics, and round-trip honeypot queries concurrently
   const [mintCheck, top10ExclVaultPct, rugCheck, honeypotCheck, bundleRisk] = await Promise.all([
-    withTimeout(checkOnChainMint(mintPubkey), 3000, {
+    withTimeout(checkOnChainMint(mintPubkey), 1500, {
       mintAuthorityRevoked: null,
       freezeAuthorityRevoked: null,
       tokenProgram: "unknown" as const,
       dangerousExtensions: [],
       supply: null,
     }),
-    withTimeout(checkTop10Concentration(mintPubkey, null), 3000, null),
+    withTimeout(checkTop10Concentration(mintPubkey, null), 1000, null),
     token.isBondingCurve
       ? Promise.resolve<RugCheckSummary>({ status: "unindexed", score: null, lpLockedPct: null, risks: [] })
       : fetchRugCheck(token.mint),
@@ -392,7 +409,7 @@ export async function auditToken(
           roundTripLossPct: null,
           reason: "Skipped round-trip quote on bonding curve.",
         })
-      : withTimeout(simulateRoundTrip(token.mint), 4500, {
+      : withTimeout(simulateRoundTrip(token.mint), 2500, {
           status: "unverified" as const,
           buyOk: false,
           sellOk: false,
@@ -400,7 +417,7 @@ export async function auditToken(
           reason: "Round-trip simulation timed out.",
         }),
     shouldCheckBundle
-      ? withTimeout(checkLaunchBundleRisk(mintPubkey), 2500, {
+      ? withTimeout(checkLaunchBundleRisk(mintPubkey), 1000, {
           checked: false,
           highRisk: false,
           slot0Count: 0,

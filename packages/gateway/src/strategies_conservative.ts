@@ -469,7 +469,7 @@ export async function scanExp004CompressionBreakouts(minLiquidityUsd = 35_000): 
       rationale: sig.reason,
       minLiquidityUsd,
       maxRugProb: 0.65,
-      minWinner2xProb: 0.16,
+      minWinner2xProb: 0.11,
     });
     exp004Cooldown.set(mint, now + 24 * 60 * 60 * 1000);
     if (out.enqueued) emitted++;

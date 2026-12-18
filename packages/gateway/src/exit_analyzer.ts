@@ -109,14 +109,23 @@ export function evaluateExitDecision(
   // Compute dynamic stop-loss price floor
   let activeStopPriceUsd = pos.entryPriceUsd * (1 - initialHardStopPct / 100);
   if (pos.tp2Taken || peakGainPct >= tp2TargetPct) {
-    // Tight 12% trailing stop from peak, floored at +40% (+60% for snipes) above entry
-    activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.88, pos.entryPriceUsd * (isSnipe ? 1.6 : 1.4));
+    // Post-TP2 runner/moonbag trail: snipes get 18% trail floored at +60%, standard gets 12% floored at +40%
+    activeStopPriceUsd = Math.max(
+      newPeakPriceUsd * (isSnipe ? 0.82 : 0.88),
+      pos.entryPriceUsd * (isSnipe ? 1.6 : 1.4)
+    );
   } else if (pos.tp1Taken || peakGainPct >= tp1TargetPct) {
-    // 15% trailing stop from peak, floored at +2% above entry (covers exit tip/fee)
-    activeStopPriceUsd = Math.max(newPeakPriceUsd * 0.85, pos.entryPriceUsd * 1.02);
+    // Post-TP1 trail: snipes get wider 22% room on remaining house-money bag so normal swings don't shake out runners
+    activeStopPriceUsd = Math.max(
+      newPeakPriceUsd * (isSnipe ? 0.78 : 0.85),
+      pos.entryPriceUsd * 1.02
+    );
   } else if (peakGainPct >= 20) {
-    // Ratchet stop up to true breakeven (+2% to cover exit fee/tip) once position proves +20% momentum
-    activeStopPriceUsd = Math.max(activeStopPriceUsd, pos.entryPriceUsd * 1.02);
+    // Standard: ratchet to +2% breakeven; Snipe (between +20% and +25% TP1): tighten stop to -8% so wicks don't clip before TP1 fires
+    activeStopPriceUsd = Math.max(
+      activeStopPriceUsd,
+      pos.entryPriceUsd * (isSnipe ? 0.92 : 1.02)
+    );
   }
 
   const base = {
@@ -227,11 +236,13 @@ export function evaluateExitDecision(
 
   // ── LAYER 3: MOMENTUM EXHAUSTION / SELL-WALL DISTRIBUTION EXIT ──
   const sellRatio = tick.sells5m / Math.max(1, tick.buys5m);
+  const exhaustMinGain = isSnipe ? 35 : 15;
+  const exhaustMinDrawdown = isSnipe ? 14 : 8;
   if (
-    gainPct >= 15 &&
+    gainPct >= exhaustMinGain &&
     tick.sells5m >= 10 &&
     sellRatio >= 1.8 &&
-    drawdownFromPeakPct >= 8
+    drawdownFromPeakPct >= exhaustMinDrawdown
   ) {
     return {
       ...base,
@@ -258,9 +269,13 @@ export function evaluateExitDecision(
 
   // ── LAYER 5: STAGNATION & MAX HORIZON TIME EXIT ──
   const ageMinutes = (tick.observedAt.getTime() - pos.openedAt.getTime()) / 60000;
+  // Never force-close a trade that already took TP1/TP2 or locked its stop at/above entry:
+  // winners exit strictly via trailing stop, sell-wall distribution, or liquidity drain—never a clock.
+  const hasLockedProfitRunner =
+    pos.tp1Taken || pos.tp2Taken || activeStopPriceUsd >= pos.entryPriceUsd;
   const effectiveMaxHold = isSnipe ? Math.min(config.maxHoldMinutes, 120) : config.maxHoldMinutes;
   const effectiveStagnation = isSnipe ? Math.min(config.stagnationMinutes, 25) : config.stagnationMinutes;
-  if (ageMinutes >= effectiveMaxHold) {
+  if (!hasLockedProfitRunner && ageMinutes >= effectiveMaxHold) {
     return {
       ...base,
       action: "TIME_EXIT",
@@ -270,7 +285,7 @@ export function evaluateExitDecision(
     };
   }
 
-  if (ageMinutes >= effectiveStagnation && gainPct < 5 && peakGainPct < 15) {
+  if (!hasLockedProfitRunner && ageMinutes >= effectiveStagnation && gainPct < 5 && peakGainPct < 15) {
     return {
       ...base,
       action: "TIME_EXIT",

@@ -18,6 +18,7 @@ import {
 } from "./strategies_conservative.js";
 import { evaluateSnipeVelocity } from "./worker-snipe.js";
 import { checkEntryDrift } from "./exit_pricing.js";
+import { evaluateBuyImpactGate } from "./jito.js";
 import {
   buildZipArchive,
   normalizeDataset,
@@ -129,6 +130,62 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     }
   );
   assert.equal(above20Peak.action, "TRAIL_STOP");
+
+  // Snipe runner protections: (a) +24% peak before TP1 tightens to -8% rather than getting wicked at +2%,
+  // (b) winning snipe after 150m (> 120m old cap) keeps riding under trailing stop instead of TIME_EXIT.
+  const preTp1Dip = evaluateExitDecision(
+    { ...snipePos, peakPriceUsd: 1.24 },
+    {
+      priceUsd: 0.98, // -2% holds (within -8% pre-TP1 floor)
+      liquidityUsd: 24000,
+      volume5mUsd: 15000,
+      buys5m: 20,
+      sells5m: 15,
+      priceChange5mPct: -5,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(preTp1Dip.action, "HOLD");
+
+  // (b) winning locked-profit runner keeps riding even at 600m (never TIME_EXIT), while unlocked unproven snipe exits at 125m.
+  const snipeRunner600m = evaluateExitDecision(
+    {
+      ...snipePos,
+      openedAt: new Date(Date.now() - 600 * 60 * 1000),
+      tp1Taken: true,
+      remainingPct: 35,
+      peakPriceUsd: 1.45,
+    },
+    {
+      priceUsd: 1.32, // +32% (only -9% off peak, inside 22% runner trail) -> HOLD beyond any clock horizon
+      liquidityUsd: 30000,
+      volume5mUsd: 12000,
+      buys5m: 20,
+      sells5m: 15,
+      priceChange5mPct: 3,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(snipeRunner600m.action, "HOLD");
+
+  const snipeUnlocked125m = evaluateExitDecision(
+    {
+      ...snipePos,
+      openedAt: new Date(Date.now() - 125 * 60 * 1000),
+      tp1Taken: false,
+      peakPriceUsd: 1.12,
+    },
+    {
+      priceUsd: 1.04, // never unlocked TP1 or +20% stop -> still frees slot at 120m TIME_EXIT
+      liquidityUsd: 30000,
+      volume5mUsd: 12000,
+      buys5m: 20,
+      sells5m: 15,
+      priceChange5mPct: 0,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(snipeUnlocked125m.action, "TIME_EXIT");
 }
 
 // 2. Predictive Shield emergency dump exit
@@ -592,6 +649,22 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   const z = buildZipArchive([{ name: "a.csv", data: Buffer.from("x,y\n1,2\n") }]);
   assert.equal(z.readUInt32LE(0), 0x04034b50);
   assert.ok(z.includes(Buffer.from("a.csv")));
+}
+
+// Execution buy impact gate: fallback to round-trip SOL verification when Jupiter USD oracle spikes
+{
+  assert.equal(
+    evaluateBuyImpactGate({ priceImpactPct: 1.8, maxImpactPct: 2.5, verifyRoundTripWhenOracleHigh: false }),
+    "pass"
+  );
+  assert.equal(
+    evaluateBuyImpactGate({ priceImpactPct: 12.5, maxImpactPct: 2.5, verifyRoundTripWhenOracleHigh: false }),
+    "abort"
+  );
+  assert.equal(
+    evaluateBuyImpactGate({ priceImpactPct: 12.5, maxImpactPct: 2.5, verifyRoundTripWhenOracleHigh: true }),
+    "verify_round_trip"
+  );
 }
 
 console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

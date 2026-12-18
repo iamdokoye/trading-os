@@ -41,6 +41,7 @@ export interface ExecutionResult {
   solAmount: number;
   estimatedTokensOut: string;
   priceImpactPct: number;
+  roundTripLossPct?: number;
   jitoTipSol: number;
   bundleId?: string;
   signature?: string;
@@ -65,6 +66,11 @@ export interface ExecutionOverrides {
   jitoTipSol?: number;
   /** Emergency exits (rug/liquidity drain) skip the price-impact abort: getting out beats a clean fill. */
   ignoreImpactCap?: boolean;
+  /**
+   * When true, a high Jupiter USD-oracle `priceImpactPct` (> slippageBps) is verified via an actual
+   * reverse-sell SOL round-trip probe rather than aborting immediately on stale USD oracle tags.
+   */
+  verifyRoundTripWhenOracleHigh?: boolean;
 }
 
 /**
@@ -362,10 +368,80 @@ async function submitJupiterJitoSwap(
   return { bundleId, signature };
 }
 
+export interface RoundTripSpreadCheck {
+  ok: boolean;
+  roundTripLossPct: number | null;
+  reverseImpactPct: number;
+  error?: string;
+}
+
+/**
+ * Verifies real SOL -> token -> SOL execution loss using a live Jupiter reverse-sell quote.
+ * Unlike Jupiter's off-chain USD-oracle `priceImpactPct`, this directly measures route slippage + hidden tax in SOL.
+ */
+export async function verifyBuyRoundTripSpread(
+  mint: string,
+  solAmount: number,
+  estimatedTokensOut: string,
+  slippageBps: number
+): Promise<RoundTripSpreadCheck> {
+  if (!estimatedTokensOut || BigInt(estimatedTokensOut) <= 0n || solAmount <= 0) {
+    return {
+      ok: false,
+      roundTripLossPct: null,
+      reverseImpactPct: 0,
+      error: "Buy quote returned zero tokens.",
+    };
+  }
+  try {
+    const revQuote = await getJupiterSellQuote(mint, estimatedTokensOut, slippageBps);
+    const revSol = Number(revQuote.outAmount || 0) / LAMPORTS_PER_SOL;
+    if (!Number.isFinite(revSol) || revSol <= 0) {
+      return {
+        ok: false,
+        roundTripLossPct: 100,
+        reverseImpactPct: 100,
+        error: "Reverse sell quote returned 0 SOL (illiquid or honeypot route).",
+      };
+    }
+    const roundTripLossPct = Number((((solAmount - revSol) / solAmount) * 100).toFixed(2));
+    const reverseImpactPct = Number(revQuote.priceImpactPct || 0) * 100;
+    if (roundTripLossPct > config.maxRoundTripLossPct) {
+      return {
+        ok: false,
+        roundTripLossPct,
+        reverseImpactPct,
+        error: `Round-trip spread ${roundTripLossPct.toFixed(2)}% exceeds safety cap (${config.maxRoundTripLossPct}%).`,
+      };
+    }
+    return { ok: true, roundTripLossPct, reverseImpactPct };
+  } catch {
+    return {
+      ok: false,
+      roundTripLossPct: null,
+      reverseImpactPct: 0,
+      error: "Reverse sell quote unavailable at entry; aborting fill.",
+    };
+  }
+}
+
+/**
+ * Pure gate deciding whether `executeBuyOrder` should abort or verify a high Jupiter `priceImpactPct`.
+ * Exported for deterministic unit testing without live Jupiter calls.
+ */
+export function evaluateBuyImpactGate(params: {
+  priceImpactPct: number;
+  maxImpactPct: number;
+  verifyRoundTripWhenOracleHigh?: boolean;
+}): "pass" | "verify_round_trip" | "abort" {
+  if (params.priceImpactPct <= params.maxImpactPct) return "pass";
+  return params.verifyRoundTripWhenOracleHigh ? "verify_round_trip" : "abort";
+}
+
 /**
  * Deterministic Buy Execution enforcing docs/RULES.md hard limits:
  * - Hard trade size cap (config.maxTradeSol)
- * - Hard price impact / slippage abort (config.maxSlippageBps / 100)
+ * - Hard price impact / slippage abort or round-trip SOL spread check
  * - Paper mode simulation by default (Stage 4); Live Jito bundle only if explicitly enabled
  */
 export async function executeBuyOrder(
@@ -406,10 +482,16 @@ export async function executeBuyOrder(
     };
   }
 
-  // Hard Risk Limit 2: Max Slippage / Price Impact <= 2.5% (RULES.md §2)
+  // Hard Risk Limit 2: Max Slippage / Price Impact <= maxImpactPct (or SOL round-trip check when USD oracle lags on fresh pools)
   const priceImpactPct = Number(quote.priceImpactPct || 0) * 100;
   const maxImpactPct = slippageBps / 100;
-  if (priceImpactPct > maxImpactPct) {
+  let verifiedRoundTripLossPct: number | undefined;
+  const impactAction = evaluateBuyImpactGate({
+    priceImpactPct,
+    maxImpactPct,
+    verifyRoundTripWhenOracleHigh: overrides?.verifyRoundTripWhenOracleHigh,
+  });
+  if (impactAction === "abort") {
     return {
       mode: config.executionMode,
       ok: false,
@@ -421,6 +503,23 @@ export async function executeBuyOrder(
       error: `Aborted: price impact ${priceImpactPct.toFixed(2)}% exceeds limit (${maxImpactPct.toFixed(2)}%).`,
     };
   }
+  if (impactAction === "verify_round_trip") {
+    const rt = await verifyBuyRoundTripSpread(outputMint, solAmount, quote.outAmount, slippageBps);
+    if (!rt.ok) {
+      return {
+        mode: config.executionMode,
+        ok: false,
+        mint: outputMint,
+        solAmount,
+        estimatedTokensOut: quote.outAmount,
+        priceImpactPct: Math.max(priceImpactPct, rt.reverseImpactPct),
+        roundTripLossPct: rt.roundTripLossPct ?? undefined,
+        jitoTipSol,
+        error: rt.error || `Aborted: price impact ${priceImpactPct.toFixed(2)}% exceeds limit (${maxImpactPct.toFixed(2)}%).`,
+      };
+    }
+    verifiedRoundTripLossPct = rt.roundTripLossPct ?? undefined;
+  }
 
   // Stage 4 Paper Mode (Default Safe Path)
   if (config.executionMode === "paper") {
@@ -431,6 +530,7 @@ export async function executeBuyOrder(
       solAmount,
       estimatedTokensOut: quote.outAmount,
       priceImpactPct,
+      roundTripLossPct: verifiedRoundTripLossPct,
       jitoTipSol,
     };
   }

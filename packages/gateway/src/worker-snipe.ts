@@ -115,9 +115,6 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     return;
   }
 
-  // Once velocity & initial age clear, lock out for 10m so we don't spam RPC/Gatekeeper on the same pool
-  snipedOrChecked.set(mint, now + 10 * 60 * 1000);
-
   // Run rapid Gatekeeper once (strict fail-closed honeypot + on-chain authority/ext checks) and pass to vetAndEnqueueSignal
   const audit = await auditToken(resolved, { requireHoneypotVerified: true });
   const gkFlags = extractGatekeeperFlags(audit);
@@ -134,6 +131,11 @@ async function processSnipeCandidate(mint: string): Promise<void> {
   });
   const nonAgeFailures = audit.failures.filter((f) => !f.includes("block-0 PVP zone"));
   if (nonAgeFailures.length > 0) {
+    // Transient unindexed/unverified failures retry in 2m; permanent mint/freeze/honeypot blocks lock out 10m
+    const transientOnly = gkFlags.failureFlags.every(
+      (f) => f === "lp_not_locked" || f === "honeypot_unverified" || f === "mint_unverified" || f === "freeze_unverified" || f === "pool_too_young"
+    );
+    snipedOrChecked.set(mint, now + (transientOnly ? 2 * 60 * 1000 : 10 * 60 * 1000));
     console.log(`[bot-4:snipe] Rejected ${resolved.symbol}: ${nonAgeFailures.join("; ")}`);
     return;
   }
@@ -153,6 +155,8 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     features,
   });
   if (shield.blockEntry) {
+    // Soft Shield blocks (e.g. borderline pRug 0.50 on early flow) retry in 60s instead of locking out for 10m
+    snipedOrChecked.set(mint, now + 60 * 1000);
     console.log(`[bot-4:snipe] Shield blocked ${resolved.symbol}: ${shield.reasons.join(", ")}`);
     return;
   }
@@ -181,6 +185,7 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     minLiquidityUsd: SNIPE_MIN_LIQUIDITY_USD,
   });
 
+  snipedOrChecked.set(mint, now + 10 * 60 * 1000);
   if (res.enqueued) {
     console.log(`[bot-4:snipe] ⚡ Enqueued snipe ${resolved.symbol} (${mint.slice(0, 8)}...) tip=${boostedTip} SOL`);
   }
