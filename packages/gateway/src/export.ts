@@ -1,8 +1,9 @@
+import { crc32, deflateRawSync } from "node:zlib";
 import { config } from "./config.js";
 import { dbPool } from "./db.js";
 import { classifySleeveBucket } from "./dashboard.js";
 
-export type ExportDataset =
+export type SingleExportDataset =
   | "positions"
   | "fills"
   | "events"
@@ -11,9 +12,22 @@ export type ExportDataset =
   | "snapshots"
   | "risk";
 
+export type ExportDataset = SingleExportDataset | "all";
+
 export type ExportFormat = "csv" | "tsv" | "json" | "jsonl";
 
+export const SINGLE_EXPORT_DATASETS: ReadonlyArray<SingleExportDataset> = [
+  "positions",
+  "fills",
+  "events",
+  "audits",
+  "predictions",
+  "snapshots",
+  "risk",
+];
+
 export const EXPORT_DATASETS: ReadonlyArray<{ key: ExportDataset; label: string }> = [
+  { key: "all", label: "All Datasets (ZIP / Bundle)" },
   { key: "positions", label: "Trades (Positions)" },
   { key: "fills", label: "Paper Fills & Latency" },
   { key: "events", label: "Position Lifecycle Events" },
@@ -35,6 +49,7 @@ export interface ParsedExportWindow {
 
 export function normalizeDataset(raw: string | null | undefined): ExportDataset {
   const s = (raw || "").trim().toLowerCase();
+  if (s === "all" || s === "bundle" || s === "everything") return "all";
   if (s === "trades" || s === "position" || s === "positions") return "positions";
   if (s === "fill" || s === "fills" || s === "paper_fills") return "fills";
   if (s === "event" || s === "events" || s === "position_events") return "events";
@@ -45,7 +60,7 @@ export function normalizeDataset(raw: string | null | undefined): ExportDataset 
   if (s === "snap" || s === "snaps" || s === "snapshot" || s === "snapshots") return "snapshots";
   if (s === "risk" || s === "risk_events") return "risk";
   throw new Error(
-    `Unknown dataset "${raw}". Expected one of: positions, fills, events, audits, predictions, snapshots, risk.`
+    `Unknown dataset "${raw}". Expected one of: all, positions, fills, events, audits, predictions, snapshots, risk.`
   );
 }
 
@@ -202,6 +217,72 @@ function buildTimeClause(
   return parts.length > 0 ? parts.join(" AND ") : "TRUE";
 }
 
+/**
+ * Builds a standard deflated ZIP archive in memory (zero external dependencies).
+ */
+export function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const raw = entry.data;
+    const compressed = deflateRawSync(raw);
+    const crc = crc32(raw) >>> 0;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4); // version needed
+    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 flag
+    localHeader.writeUInt16LE(8, 8); // deflate
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(raw.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, compressed);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(8, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(raw.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
 export interface ExportResult {
   dataset: ExportDataset;
   format: ExportFormat;
@@ -210,23 +291,15 @@ export interface ExportResult {
   count: number;
   filename: string;
   contentType: string;
-  body: string;
+  body: string | Buffer;
 }
 
-export async function runDataExport(opts: {
-  dataset?: string | null;
-  format?: string | null;
-  window?: string | null;
-  from?: string | null;
-  to?: string | null;
-  cohort?: string | null;
-}): Promise<ExportResult> {
-  const dataset = normalizeDataset(opts.dataset || "positions");
-  const format = normalizeFormat(opts.format || "csv");
-  const win = parseExportWindow(opts.window, opts.from, opts.to);
-  const cohort = (opts.cohort || "all").trim() || "all";
+async function fetchDatasetRows(
+  dataset: SingleExportDataset,
+  win: ParsedExportWindow,
+  cohort: string
+): Promise<{ rows: Array<Record<string, unknown>>; columns: string[] }> {
   const useCohortFilter = cohort !== "all";
-
   const params: unknown[] = [];
   let sql = "";
   let columns: string[] = [];
@@ -330,8 +403,8 @@ export async function runDataExport(opts: {
     const timeWhere = buildTimeClause("pe.event_at", win, params);
     let cohortWhere = "TRUE";
     if (useCohortFilter) {
-      params.push(cohort, config.cohort);
-      cohortWhere = `(p.cohort = $${params.length - 1} OR (pf.position_id IS NULL AND $${params.length - 1} = $${params.length}))`;
+      params.push(cohort);
+      cohortWhere = `p.cohort = $${params.length}`;
     }
     sql = `
       SELECT
@@ -462,15 +535,108 @@ export async function runDataExport(opts: {
         }))
       : res.rows;
 
+  return { rows, columns };
+}
+
+export async function runDataExport(opts: {
+  dataset?: string | null;
+  format?: string | null;
+  window?: string | null;
+  from?: string | null;
+  to?: string | null;
+  cohort?: string | null;
+}): Promise<ExportResult> {
+  const dataset = normalizeDataset(opts.dataset || "positions");
+  const format = normalizeFormat(opts.format || "csv");
+  const win = parseExportWindow(opts.window, opts.from, opts.to);
+  const cohort = (opts.cohort || "all").trim() || "all";
+
+  const safeCohort = cohort.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const safeWin = win.label.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const dateTag = new Date().toISOString().slice(0, 10);
+
+  if (dataset === "all") {
+    const loaded = await Promise.all(
+      SINGLE_EXPORT_DATASETS.map(async (ds) => ({
+        ds,
+        ...(await fetchDatasetRows(ds, win, cohort)),
+      }))
+    );
+    const totalCount = loaded.reduce((s, x) => s + x.rows.length, 0);
+    const counts = Object.fromEntries(loaded.map((x) => [x.ds, x.rows.length]));
+
+    if (format === "json") {
+      const body = JSON.stringify(
+        {
+          dataset: "all",
+          window: win.label,
+          cohort,
+          totalCount,
+          counts,
+          exportedAt: new Date().toISOString(),
+          datasets: Object.fromEntries(loaded.map((x) => [x.ds, x.rows])),
+        },
+        null,
+        2
+      );
+      return {
+        dataset,
+        format,
+        window: win.label,
+        cohort,
+        count: totalCount,
+        filename: `trading-os_all_${safeCohort}_${safeWin}_${dateTag}.json`,
+        contentType: "application/json; charset=utf-8",
+        body,
+      };
+    }
+
+    const entries: Array<{ name: string; data: Buffer }> = loaded.map((x) => {
+      const s = serializeRows(x.rows, x.columns, format, {
+        dataset: x.ds,
+        window: win.label,
+        cohort,
+      });
+      return { name: `${x.ds}.${s.ext}`, data: Buffer.from(s.body, "utf8") };
+    });
+    entries.push({
+      name: "manifest.json",
+      data: Buffer.from(
+        JSON.stringify(
+          {
+            dataset: "all",
+            format,
+            window: win.label,
+            cohort,
+            totalCount,
+            counts,
+            exportedAt: new Date().toISOString(),
+          },
+          null,
+          2
+        ),
+        "utf8"
+      ),
+    });
+
+    return {
+      dataset,
+      format,
+      window: win.label,
+      cohort,
+      count: totalCount,
+      filename: `trading-os_all_${safeCohort}_${safeWin}_${dateTag}.zip`,
+      contentType: "application/zip",
+      body: buildZipArchive(entries),
+    };
+  }
+
+  const { rows, columns } = await fetchDatasetRows(dataset, win, cohort);
   const serialized = serializeRows(rows, columns, format, {
     dataset,
     window: win.label,
     cohort,
   });
-
-  const safeCohort = cohort.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const safeWin = win.label.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const dateTag = new Date().toISOString().slice(0, 10);
   const filename = `trading-os_${dataset}_${safeCohort}_${safeWin}_${dateTag}.${serialized.ext}`;
 
   return {

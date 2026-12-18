@@ -203,10 +203,50 @@ const DEX_MAX_ADDRESSES = 30;
 const MISSING_TICKS_BEFORE_RUG = 3;
 const missingTickCount = new Map<string, number>();
 
-async function fetchLiveTicksForMints(mints: string[]): Promise<Map<string, LiveMarketTick>> {
-  const ticks = new Map<string, LiveMarketTick>();
+interface LiveTickBatch {
+  byMint: Map<string, LiveMarketTick>;
+  byPool: Map<string, LiveMarketTick>;
+}
+
+function pairToTick(p: DexLivePair, observedAt: Date): LiveMarketTick {
+  return {
+    priceUsd: Number(p.priceUsd || 0),
+    liquidityUsd: Number(p.liquidity?.usd || 0),
+    volume5mUsd: Number(p.volume?.m5 || 0),
+    buys5m: Number(p.txns?.m5?.buys || 0),
+    sells5m: Number(p.txns?.m5?.sells || 0),
+    priceChange5mPct: Number(p.priceChange?.m5 || 0),
+    observedAt,
+  };
+}
+
+function pickTickForPool(
+  batch: LiveTickBatch,
+  mint: string,
+  poolAddress: string | null
+): LiveMarketTick | undefined {
+  if (poolAddress) {
+    const exact = batch.byPool.get(poolAddress);
+    if (exact) {
+      missingTickCount.delete(`pool:${poolAddress}`);
+      return exact;
+    }
+    const poolMissKey = `pool:${poolAddress}`;
+    const misses = (missingTickCount.get(poolMissKey) ?? 0) + 1;
+    missingTickCount.set(poolMissKey, misses);
+    if (misses < MISSING_TICKS_BEFORE_RUG) {
+      // Wait before falling back to a secondary pool or treating a temporary API omission as a rug.
+      return undefined;
+    }
+  }
+  return batch.byMint.get(mint);
+}
+
+async function fetchLiveTicksForMints(mints: string[]): Promise<LiveTickBatch> {
+  const byMint = new Map<string, LiveMarketTick>();
+  const byPool = new Map<string, LiveMarketTick>();
   const unique = Array.from(new Set(mints));
-  if (unique.length === 0) return ticks;
+  if (unique.length === 0) return { byMint, byPool };
 
   for (let i = 0; i < unique.length; i += DEX_MAX_ADDRESSES) {
     const chunk = unique.slice(i, i + DEX_MAX_ADDRESSES);
@@ -224,6 +264,9 @@ async function fetchLiveTicksForMints(mints: string[]): Promise<Map<string, Live
         if (p.chainId !== "solana") continue;
         const mint = p.baseToken?.address;
         if (!mint) continue;
+        if (p.pairAddress) {
+          byPool.set(p.pairAddress, pairToTick(p, now));
+        }
         const liq = Number(p.liquidity?.usd || 0);
         const curr = bestByMint.get(mint);
         if (!curr || liq > Number(curr.liquidity?.usd || 0)) bestByMint.set(mint, p);
@@ -233,21 +276,13 @@ async function fetchLiveTicksForMints(mints: string[]): Promise<Map<string, Live
         const p = bestByMint.get(mint);
         if (p) {
           missingTickCount.delete(mint);
-          ticks.set(mint, {
-            priceUsd: Number(p.priceUsd || 0),
-            liquidityUsd: Number(p.liquidity?.usd || 0),
-            volume5mUsd: Number(p.volume?.m5 || 0),
-            buys5m: Number(p.txns?.m5?.buys || 0),
-            sells5m: Number(p.txns?.m5?.sells || 0),
-            priceChange5mPct: Number(p.priceChange?.m5 || 0),
-            observedAt: now,
-          });
+          byMint.set(mint, pairToTick(p, now));
         } else {
           // Only treat a pair as gone (rug/delist) after several consecutive misses.
           const misses = (missingTickCount.get(mint) ?? 0) + 1;
           missingTickCount.set(mint, misses);
           if (misses >= MISSING_TICKS_BEFORE_RUG) {
-            ticks.set(mint, {
+            byMint.set(mint, {
               priceUsd: 0,
               liquidityUsd: 0,
               volume5mUsd: 0,
@@ -264,7 +299,7 @@ async function fetchLiveTicksForMints(mints: string[]): Promise<Map<string, Live
     }
   }
 
-  return ticks;
+  return { byMint, byPool };
 }
 
 /**
@@ -276,7 +311,7 @@ function scheduleFillLatencyAudit(fillId: number, mint: string, priceT0Usd: numb
     setTimeout(async () => {
       try {
         const ticks = await fetchLiveTicksForMints([mint]);
-        const t = ticks.get(mint);
+        const t = ticks.byMint.get(mint);
         if (t && t.priceUsd > 0) {
           await updatePaperFillLatency(fillId, horizon, t.priceUsd, priceT0Usd);
         }
@@ -345,7 +380,7 @@ async function handleManualSellJob(job: ExecJobPayload): Promise<void> {
     priceChange5mPct: 0,
     observedAt: new Date(),
   };
-  let tick = liveTicks.get(pos.mintAddress) ?? fallbackTick;
+  let tick = pickTickForPool(liveTicks, pos.mintAddress, pos.poolAddress) ?? fallbackTick;
   tick = await withJupiterMark(pos, tick);
 
   const isPanic = Boolean(job.rationale?.includes("PANIC"));
@@ -583,7 +618,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
 
   // 2. Refresh live market tick, guard against queue-chase drift, & fetch Jupiter quote
   const preTicks = await fetchLiveTicksForMints([job.mint]);
-  const liveEntryTick = preTicks.get(job.mint);
+  const liveEntryTick = pickTickForPool(preTicks, job.mint, job.poolAddress);
   const execPriceUsd =
     liveEntryTick && liveEntryTick.priceUsd > 0 ? liveEntryTick.priceUsd : job.priceUsd;
   const execLiquidityUsd =
@@ -980,6 +1015,7 @@ const MID_SHIELD_LOG_INTERVAL_MS = 5 * 60 * 1000;
 let lastMtmCheckAt = 0;
 let lastReconcileAt = 0;
 const zeroBalanceStrikes = new Map<number, number>();
+const liqDrainStrikes = new Map<number, number>();
 const orphanAlertedMints = new Set<string>();
 
 async function reconcileLiveWallet(openPositions: OpenPositionState[]): Promise<void> {
@@ -1101,14 +1137,14 @@ async function runWatcherTick(): Promise<void> {
   );
   const ticks = await fetchLiveTicksForMints(uniqueMints);
 
-  await evaluateLimitOrders(openOrders, ticks);
-  await evaluateWatchlistAlerts(watchlist, ticks);
+  await evaluateLimitOrders(openOrders, ticks.byMint);
+  await evaluateWatchlistAlerts(watchlist, ticks.byMint);
 
   if (openPositions.length === 0) return;
 
   for (const basePos of openPositions) {
     let pos = basePos;
-    let tick: LiveMarketTick | undefined = ticks.get(pos.mintAddress);
+    let tick: LiveMarketTick | undefined = pickTickForPool(ticks, pos.mintAddress, pos.poolAddress);
     let decision: ExitDecision | null = null;
     let isReplay = false;
 
@@ -1197,6 +1233,7 @@ async function runWatcherTick(): Promise<void> {
     if (!tick) continue;
 
     if (decision.action === "HOLD") {
+      liqDrainStrikes.delete(pos.id);
       await updatePositionTick(
         pos.id,
         tick.priceUsd,
@@ -1206,6 +1243,20 @@ async function runWatcherTick(): Promise<void> {
       );
       continue;
     }
+
+    // Require 2 consecutive non-zero LIQ_DRAIN_EXIT ticks before exiting so a single-poll DexScreener
+    // liquidity glitch never closes a healthy pool prematurely.
+    if (!isReplay && decision.action === "LIQ_DRAIN_EXIT" && tick.priceUsd > 0 && tick.liquidityUsd > 0) {
+      const strikes = (liqDrainStrikes.get(pos.id) ?? 0) + 1;
+      liqDrainStrikes.set(pos.id, strikes);
+      if (strikes < 2) {
+        console.warn(
+          `[bot-3] ⚠️ Liq drain strike 1/2 for #${pos.id} (${pos.symbol}): liq=$${Math.round(tick.liquidityUsd)} (confirming next tick)`
+        );
+        continue;
+      }
+    }
+    liqDrainStrikes.delete(pos.id);
 
     const isEmergency =
       decision.action === "LIQ_DRAIN_EXIT" || decision.action === "PREDICTIVE_DUMP_EXIT";

@@ -19,6 +19,7 @@ import {
 import { evaluateSnipeVelocity } from "./worker-snipe.js";
 import { checkEntryDrift } from "./exit_pricing.js";
 import {
+  buildZipArchive,
   normalizeDataset,
   normalizeFormat,
   parseExportWindow,
@@ -75,6 +76,17 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     observedAt: new Date(),
   });
   assert.equal(hardOut.action, "HARD_STOP");
+
+  const earlyTp1 = evaluateExitDecision(snipePos, {
+    priceUsd: 1.26, // +26% -> triggers lowered snipe TP1 (25%)
+    liquidityUsd: 24000,
+    volume5mUsd: 15000,
+    buys5m: 30,
+    sells5m: 10,
+    priceChange5mPct: 26,
+    observedAt: new Date(),
+  });
+  assert.equal(earlyTp1.action, "PARTIAL_TP");
 
   const houseMoney = evaluateExitDecision(snipePos, {
     priceUsd: 1.65, // +65% -> triggers snipe TP1 & sells >= 61% to recover 100% principal
@@ -202,6 +214,14 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   assert.equal(sig.triggered, true);
   assert.ok(sig.volMultiple >= 4.0);
   assert.ok(sig.buyerMultiple >= 3.0);
+
+  // Zombie breakout: huge relative multiple (10x vol, 8x buys) but below absolute USD/buyer floors
+  const zombieBars = [];
+  for (let i = 0; i < 36; i++) {
+    zombieBars.push({ bucketMs: t0 + i * 900_000, open: 1.0, close: 1.0, liquidity: 100_000, volume15m: 20, buys15m: 0.25 });
+  }
+  zombieBars.push({ bucketMs: t0 + 36 * 900_000, open: 1.0, close: 1.12, liquidity: 105_000, volume15m: 200, buys15m: 2 });
+  assert.equal(evaluateExp003Breakout(zombieBars).triggered, false);
 }
 
 // 4. EXP-001 Smart Money Confluence
@@ -566,6 +586,12 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     cohort: "v3",
   });
   assert.ok(tsv.body.startsWith("id\tsymbol\tpnl_sol\n"));
+
+  assert.equal(normalizeDataset("all"), "all");
+  assert.equal(normalizeDataset("bundle"), "all");
+  const z = buildZipArchive([{ name: "a.csv", data: Buffer.from("x,y\n1,2\n") }]);
+  assert.equal(z.readUInt32LE(0), 0x04034b50);
+  assert.ok(z.includes(Buffer.from("a.csv")));
 }
 
 console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

@@ -18,11 +18,16 @@ export interface Exp003Signal {
   reason: string;
 }
 
+export const EXP003_MIN_VOLUME_15M_USD = 2_500;
+export const EXP003_MIN_BUYS_15M = 10;
+export const EXP004_MIN_VOLUME_15M_USD = 2_000;
+export const EXP004_MIN_BUYS_15M = 8;
+
 /**
  * Pure closed-bar evaluator for EXP-003 (Volume & Unique-Buyer Breakout):
  *  1. Quiet precondition: trailing 4h mean 15m vol < trailing 7d median 15m vol
- *  2. Volume surge: latest closed 15m bar volume >= 4x trailing 4h mean
- *  3. Buyer surge: latest closed 15m bar buys >= 3x trailing 4h mean
+ *  2. Volume surge: latest closed 15m bar volume >= 4x trailing 4h mean AND >= $2,500
+ *  3. Buyer surge: latest closed 15m bar buys >= 3x trailing 4h mean AND >= 10 buys
  *  4. Direction: bar closes > open
  */
 export function evaluateExp003Breakout(bars: Bar15m[]): Exp003Signal {
@@ -61,6 +66,15 @@ export function evaluateExp003Breakout(bars: Bar15m[]): Exp003Signal {
   const volMultiple = latest.volume15m / meanVol4h;
   const buyerMultiple = latest.buys15m / meanBuys4h;
   const greenClose = latest.close > latest.open;
+
+  if (latest.volume15m < EXP003_MIN_VOLUME_15M_USD || latest.buys15m < EXP003_MIN_BUYS_15M) {
+    return {
+      triggered: false,
+      volMultiple: Number(volMultiple.toFixed(2)),
+      buyerMultiple: Number(buyerMultiple.toFixed(2)),
+      reason: `Below absolute activity floor (vol=$${Math.round(latest.volume15m)} < $${EXP003_MIN_VOLUME_15M_USD} or buys=${latest.buys15m} < ${EXP003_MIN_BUYS_15M})`,
+    };
+  }
 
   if (volMultiple >= 4.0 && buyerMultiple >= 3.0 && greenClose) {
     return {
@@ -181,7 +195,13 @@ export function evaluateCompressionBreakout(bars: Bar15m[]): CompressionBreakout
   }
 
   const brokeHigh = latest.close > compHigh && latest.close > latest.open;
-  if (brokeHigh && volMultiple >= 3.0 && buyerMultiple >= 2.5) {
+  if (
+    brokeHigh &&
+    volMultiple >= 3.0 &&
+    buyerMultiple >= 2.5 &&
+    latest.volume15m >= EXP004_MIN_VOLUME_15M_USD &&
+    latest.buys15m >= EXP004_MIN_BUYS_15M
+  ) {
     return {
       triggered: true,
       compressionRangePct: Number(compRangePct.toFixed(2)),

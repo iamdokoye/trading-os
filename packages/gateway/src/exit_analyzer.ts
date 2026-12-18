@@ -103,7 +103,7 @@ export function evaluateExitDecision(
       : Math.max(config.hardStopPct, 18)
     : config.hardStopPct;
 
-  const tp1TargetPct = isSnipe ? 30 : config.tp1GainPct;
+  const tp1TargetPct = isSnipe ? 25 : config.tp1GainPct;
   const tp2TargetPct = isSnipe ? 100 : config.tp2GainPct;
 
   // Compute dynamic stop-loss price floor
