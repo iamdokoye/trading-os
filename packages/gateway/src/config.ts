@@ -80,7 +80,7 @@ export const config = {
   maxHoldMinutes: Number(process.env.MAX_HOLD_MINUTES || "360"), // 6h EXP-002 primary horizon
   watcherPollMs: Number(process.env.WATCHER_POLL_MS || "2000"),  // 2s live position monitoring
   // Pricing / timing integrity
-  jupiterMarkMs: Number(process.env.JUPITER_MARK_MS || "2000"),         // refresh Jupiter mark every 2s watcher tick
+  jupiterMarkMs: Number(process.env.JUPITER_MARK_MS || "6000"),         // refresh Jupiter mark every 6s (2s on >=5% move)
   watcherGapSec: Number(process.env.WATCHER_GAP_SEC || "45"),           // gap between watcher ticks that triggers snapshot replay (sleep/stall)
   vetScanMs: Number(process.env.VET_SCAN_MS || "60000"),         // 60s conservative signal scanner
   exp002Enabled: process.env.EXP002_ENABLED === "true",          // paused by default after Control 1W/15L (-44.7%) failure per PROTOCOL.md

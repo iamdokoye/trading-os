@@ -85,6 +85,31 @@ assert.equal(classifySleeve("fast_sniper_v1"), "snipe");
     state: baseState(),
   });
   assert.equal(blockedCons.allowed, false);
+
+  // Snipe sleeve allows up to DEFAULT_RISK_POLICY.maxSnipePositions (10) concurrent mints
+  assert.equal(DEFAULT_RISK_POLICY.maxSnipePositions, 10);
+  const snipeAt9 = evaluateEntryRisk({
+    mint: "Snipe10",
+    strategy: "snipe_migration",
+    requestedSol: 0.05,
+    currentEquitySol: 10,
+    dailyRealizedPnlSol: 0,
+    openConservativeMints: [],
+    openSnipeMints: ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"],
+    state: baseState(),
+  });
+  assert.equal(snipeAt9.allowed, true);
+  const snipeAt10 = evaluateEntryRisk({
+    mint: "Snipe11",
+    strategy: "snipe_migration",
+    requestedSol: 0.05,
+    currentEquitySol: 10,
+    dailyRealizedPnlSol: 0,
+    openConservativeMints: [],
+    openSnipeMints: ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"],
+    state: baseState(),
+  });
+  assert.equal(snipeAt10.allowed, false);
 }
 
 // 4. Daily 3% drawdown halt

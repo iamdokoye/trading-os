@@ -37,7 +37,7 @@ export const DEFAULT_RISK_POLICY: RiskPolicyConfig = {
   conservativeEquityPctCap: Number(process.env.RISK_CONSERVATIVE_PCT_CAP || "0.02"),
   snipeEquityPctCap: Number(process.env.RISK_SNIPE_PCT_CAP || "0.005"),
   maxConservativePositions: Number(process.env.MAX_CONCURRENT_POSITIONS || "4"),
-  maxSnipePositions: Number(process.env.MAX_SNIPE_POSITIONS || "3"),
+  maxSnipePositions: Number(process.env.MAX_SNIPE_POSITIONS || "10"),
   dailyDrawdownLimitPct: Number(process.env.RISK_DAILY_DRAWDOWN_PCT || "0.03"),
   dailyMaxLossSol: Number(process.env.DAILY_MAX_LOSS_SOL || "0.5"),
   maxPortfolioDrawdownPct: Number(process.env.RISK_PEAK_DRAWDOWN_PCT || "0.10"),

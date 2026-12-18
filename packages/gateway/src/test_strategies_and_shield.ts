@@ -17,7 +17,7 @@ import {
   type Bar15m,
 } from "./strategies_conservative.js";
 import { evaluateSnipeVelocity } from "./worker-snipe.js";
-import { checkEntryDrift } from "./exit_pricing.js";
+import { checkEntryDrift, shouldRefreshJupiterMark } from "./exit_pricing.js";
 import { evaluateBuyImpactGate } from "./jito.js";
 import {
   buildZipArchive,
@@ -664,6 +664,38 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   assert.equal(
     evaluateBuyImpactGate({ priceImpactPct: 12.5, maxImpactPct: 2.5, verifyRoundTripWhenOracleHigh: true }),
     "verify_round_trip"
+  );
+}
+
+// Adaptive Jupiter mark cache: reuses fresh marks within 6s unless DexScreener jumps >= 5%
+{
+  const nowMs = 100_000;
+  assert.equal(
+    shouldRefreshJupiterMark({
+      cached: { at: nowMs - 2000, priceUsd: 1.0 },
+      dexPriceUsd: 1.02, // +2% < 5% threshold -> reuse cached mark
+      ttlMs: 6000,
+      nowMs,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRefreshJupiterMark({
+      cached: { at: nowMs - 2000, priceUsd: 1.0 },
+      dexPriceUsd: 1.06, // +6% spike -> refresh immediately
+      ttlMs: 6000,
+      nowMs,
+    }),
+    true
+  );
+  assert.equal(
+    shouldRefreshJupiterMark({
+      cached: { at: nowMs - 6500, priceUsd: 1.0 },
+      dexPriceUsd: 1.0,
+      ttlMs: 6000,
+      nowMs,
+    }),
+    true
   );
 }
 

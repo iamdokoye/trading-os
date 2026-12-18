@@ -12,7 +12,7 @@
  *      5. Strong early buy-flow imbalance (liq >= $25k, buys >= 30, buys/sells >= 1.8x)
  *  - Scales Jito priority tip dynamically based on Predictive Shield pWinner2x.
  *  - Routes to `queue:exec` under `snipe_migration` where `@trading-os/risk` clamps
- *    allocation to the micro-risk snipe sleeve (<= 0.5% equity / <= 0.15 SOL, max 3 slots).
+ *    allocation to the micro-risk snipe sleeve (<= 0.5% equity / <= 0.15 SOL, max 10 slots).
  */
 import { Redis } from "ioredis";
 import { config } from "./config.js";

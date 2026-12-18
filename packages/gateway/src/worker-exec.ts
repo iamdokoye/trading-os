@@ -60,7 +60,12 @@ import {
   type LiveMarketTick,
   type OpenPositionState,
 } from "./exit_analyzer.js";
-import { checkEntryDrift, impliedPriceUsdFromQuote, replayMissedWindow } from "./exit_pricing.js";
+import {
+  checkEntryDrift,
+  impliedPriceUsdFromQuote,
+  replayMissedWindow,
+  shouldRefreshJupiterMark,
+} from "./exit_pricing.js";
 import { auditToken } from "./gatekeeper.js";
 import { resolveToken } from "./parser.js";
 import {
@@ -831,7 +836,11 @@ const liveExitFailures = new Map<number, number>();
 const liveExitAlertAt = new Map<number, number>();
 const MAX_EMERGENCY_SELL_FAILS = 5;
 
-async function withJupiterMark(pos: OpenPositionState, tick: LiveMarketTick): Promise<LiveMarketTick> {
+async function withJupiterMark(
+  pos: OpenPositionState,
+  tick: LiveMarketTick,
+  openCount = 1
+): Promise<LiveMarketTick> {
   const dexTick: LiveMarketTick = { ...tick, priceSource: "dexscreener" };
   // Protocol track has no price-driven exits, so it needs no mark. Rug/delist ticks stay on Dex data.
   if (pos.strategy === "exp-002-protocol-6h") return dexTick;
@@ -839,8 +848,9 @@ async function withJupiterMark(pos: OpenPositionState, tick: LiveMarketTick): Pr
 
   const cached = markCache.get(pos.id);
   const nowMs = Date.now();
-  if (cached && nowMs - cached.at < config.jupiterMarkMs) {
-    return { ...tick, priceUsd: cached.priceUsd, priceSource: "jupiter_quote" };
+  const ttlMs = openCount >= 6 ? Math.max(config.jupiterMarkMs, 6000) : config.jupiterMarkMs;
+  if (!shouldRefreshJupiterMark({ cached, dexPriceUsd: tick.priceUsd, ttlMs, nowMs })) {
+    return { ...tick, priceUsd: cached!.priceUsd, priceSource: "jupiter_quote" };
   }
 
   try {
@@ -1135,9 +1145,40 @@ async function runWatcherTick(): Promise<void> {
 
   if (openPositions.length === 0) return;
 
+  // Prefetch live Jupiter marks + static Shield features concurrently across all open positions
+  // so 10+ concurrent snipes + standard positions never stall the 2s watcher tick sequentially.
+  const preloaded = new Map<
+    number,
+    { tick: LiveMarketTick; staticShield: Awaited<ReturnType<typeof loadStaticShieldFeatures>> | null }
+  >();
+  const liveTargets: Array<{ pos: OpenPositionState; tick: LiveMarketTick }> = [];
+  for (const basePos of openPositions) {
+    if (replayFrom.has(basePos.id)) continue;
+    const t = pickTickForPool(ticks, basePos.mintAddress, basePos.poolAddress);
+    if (t) liveTargets.push({ pos: basePos, tick: t });
+  }
+  if (liveTargets.length > 0) {
+    const fetched = await Promise.all(
+      liveTargets.map(async ({ pos, tick }) => {
+        const [markedTick, staticShield] = await Promise.all([
+          withJupiterMark(pos, tick, openPositions.length),
+          pos.strategy !== "exp-002-protocol-6h"
+            ? loadStaticShieldFeatures(pos.mintAddress)
+            : Promise.resolve(null),
+        ]);
+        return { posId: pos.id, tick: markedTick, staticShield };
+      })
+    );
+    for (const item of fetched) {
+      preloaded.set(item.posId, { tick: item.tick, staticShield: item.staticShield });
+    }
+  }
+
   for (const basePos of openPositions) {
     let pos = basePos;
-    let tick: LiveMarketTick | undefined = pickTickForPool(ticks, pos.mintAddress, pos.poolAddress);
+    const pre = preloaded.get(pos.id);
+    let tick: LiveMarketTick | undefined =
+      pre?.tick ?? pickTickForPool(ticks, pos.mintAddress, pos.poolAddress);
     let decision: ExitDecision | null = null;
     let isReplay = false;
 
@@ -1177,11 +1218,15 @@ async function runWatcherTick(): Promise<void> {
     // 2. Normal live evaluation (Jupiter-implied mark + Predictive Shield dump check for managed positions).
     if (!decision) {
       if (!tick) continue;
-      tick = await withJupiterMark(pos, tick);
+      if (!pre) tick = await withJupiterMark(pos, tick, openPositions.length);
       // Static features (authorities, holders, socials) come from the real entry-time record; with none
       // on file we skip shield scoring rather than score fabricated inputs and trigger a false emergency exit.
       const staticShield =
-        pos.strategy !== "exp-002-protocol-6h" ? await loadStaticShieldFeatures(pos.mintAddress) : null;
+        pre !== undefined
+          ? pre.staticShield
+          : pos.strategy !== "exp-002-protocol-6h"
+            ? await loadStaticShieldFeatures(pos.mintAddress)
+            : null;
       if (staticShield) {
         const liqSafe = Math.max(1, tick.liquidityUsd);
         const liqChg5m =

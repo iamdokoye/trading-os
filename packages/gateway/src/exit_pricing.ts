@@ -24,6 +24,26 @@ export function impliedPriceUsdFromQuote(
   return entryPriceUsd * (quotedSol / costBasisSol);
 }
 
+/**
+ * Pure cache-freshness check for Jupiter marks: reuses cached realizable price within `ttlMs`
+ * unless DexScreener moves >= 5% from the cached mark (spike toward TP or dump toward stop).
+ */
+export function shouldRefreshJupiterMark(params: {
+  cached: { at: number; priceUsd: number } | undefined;
+  dexPriceUsd: number;
+  ttlMs: number;
+  nowMs: number;
+}): boolean {
+  const { cached, dexPriceUsd, ttlMs, nowMs } = params;
+  if (!cached) return true;
+  if (nowMs - cached.at >= ttlMs) return true;
+  if (cached.priceUsd > 0 && dexPriceUsd > 0) {
+    const moveFrac = Math.abs(dexPriceUsd - cached.priceUsd) / cached.priceUsd;
+    if (moveFrac >= 0.05) return true;
+  }
+  return false;
+}
+
 export interface EntryDriftInput {
   queuedPriceUsd: number;
   queuedLiquidityUsd: number;
