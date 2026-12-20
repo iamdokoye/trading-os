@@ -251,6 +251,34 @@ export async function publishAlert(message: string): Promise<void> {
   }
 }
 
+const rateLimitAlertAt = new Map<string, number>();
+
+export function shouldEmitRateLimitAlert(
+  source: string,
+  nowMs = Date.now(),
+  cooldownMs = 5 * 60_000,
+  tracker: Map<string, number> = rateLimitAlertAt
+): boolean {
+  const last = tracker.get(source);
+  if (last !== undefined && nowMs - last < cooldownMs) return false;
+  tracker.set(source, nowMs);
+  return true;
+}
+
+/**
+ * Forwards upstream HTTP 429 rate-limit bursts to Telegram with per-source throttling
+ * so silent API throttling never stalls exits or Gatekeeper checks unnoticed.
+ */
+export async function publishRateLimitAlert(
+  source: string,
+  detail: string,
+  cooldownMs = 5 * 60_000
+): Promise<void> {
+  if (!shouldEmitRateLimitAlert(source, Date.now(), cooldownMs)) return;
+  console.warn(`[rate-limit] ${source}: ${detail}`);
+  await publishAlert(`⚠️ *UPSTREAM RATE LIMIT (${source.toUpperCase()})*\n• ${detail}`);
+}
+
 export async function hasPositionForMint(mint: string, strategy?: string): Promise<boolean> {
   if (strategy) {
     const res = await dbPool.query(

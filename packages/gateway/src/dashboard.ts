@@ -888,7 +888,7 @@ export function startDashboard(): http.Server {
     streamSub = new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
     streamSub.on("error", () => {});
     streamSub
-      .subscribe("trading_os:alerts", "trading_os:migrations", "events:migrations")
+      .subscribe("trading_os:alerts", "trading_os:migrations")
       .catch(() => {});
     streamSub.on("message", () => {
       if (sseClients.size === 0 || wakeTimer) return;

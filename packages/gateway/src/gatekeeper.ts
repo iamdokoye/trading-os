@@ -1,5 +1,6 @@
 import { Connection, PublicKey, type ParsedAccountData } from "@solana/web3.js";
 import { config } from "./config.js";
+import { publishRateLimitAlert } from "./db.js";
 import { getJupiterBuyQuote, getJupiterSellQuote } from "./jito.js";
 import type { ResolvedToken } from "./parser.js";
 
@@ -300,6 +301,10 @@ async function fetchRugCheck(mint: string): Promise<RugCheckSummary> {
     });
     if (resp.status === 404) {
       return { status: "unindexed", score: null, lpLockedPct: null, risks: [] };
+    }
+    if (resp.status === 429) {
+      void publishRateLimitAlert("rugcheck", `RugCheck API rate limited (HTTP 429) on ${mint.slice(0, 8)}...`);
+      return { status: "error", score: null, lpLockedPct: null, risks: [] };
     }
     if (!resp.ok) {
       return { status: "error", score: null, lpLockedPct: null, risks: [] };

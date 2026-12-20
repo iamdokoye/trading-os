@@ -2,7 +2,7 @@
  * BOT 4: Aggressive Snipe Sleeve Worker (Fresh Migrations & Real-Time gRPC Velocity)
  *
  * Designed for fast-lane sniping with strict automated defenses:
- *  - Listens on Redis (`events:migrations` / `events:swaps`) when Yellowstone gRPC is streaming,
+ *  - Listens on Redis (`trading_os:migrations` / `events:swaps:velocity`) when Yellowstone gRPC is streaming,
  *    plus polls fresh migrations (< 10 minutes old) every 5s.
  *  - Relaxes the 15-minute age requirement while STRICTLY enforcing:
  *      1. Mint & freeze authority revoked
@@ -218,7 +218,7 @@ async function pollFreshMigrations(stopSignal: { stopped: boolean }): Promise<vo
 async function subscribeFastEvents(stopSignal: { stopped: boolean }): Promise<void> {
   const sub = new Redis(config.redisUrl);
   sub.on("error", (err) => console.warn("[bot-4:redis]", err.message));
-  await sub.subscribe("trading_os:migrations", "events:migrations", "events:swaps:velocity");
+  await sub.subscribe("trading_os:migrations", "events:swaps:velocity");
   sub.on("message", (_channel, message) => {
     try {
       const parsed = JSON.parse(message) as { mint?: string; mint_address?: string; base_mint?: string };

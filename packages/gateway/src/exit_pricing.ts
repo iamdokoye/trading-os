@@ -44,6 +44,131 @@ export function shouldRefreshJupiterMark(params: {
   return false;
 }
 
+export interface ExtremeMarkPending {
+  priceUsd: number;
+  at: number;
+}
+
+export interface ExtremeMarkDecision {
+  accepted: boolean;
+  priceUsd: number;
+  heldReason?: string;
+}
+
+/**
+ * Two-sweep junk-quote guard for Jupiter marks (inspired by zetryn-ai's extreme_x guard):
+ * If a quote suddenly implies >= 20x entry AND diverges >= 3x above DexScreener when the
+ * prior confirmed mark was < 10x entry, hold fire until a second consecutive sweep agrees
+ * within [0.5x, 2.0x] of the spike.
+ */
+export function confirmExtremeJupiterMark(params: {
+  posId: number;
+  entryPriceUsd: number;
+  impliedPriceUsd: number;
+  dexPriceUsd: number;
+  priorConfirmedPriceUsd?: number;
+  pendingMap: Map<number, ExtremeMarkPending>;
+  nowMs: number;
+  extremeMultiple?: number;
+  dexDivergenceRatio?: number;
+  maxConfirmWindowMs?: number;
+}): ExtremeMarkDecision {
+  const {
+    posId,
+    entryPriceUsd,
+    impliedPriceUsd,
+    dexPriceUsd,
+    priorConfirmedPriceUsd,
+    pendingMap,
+    nowMs,
+    extremeMultiple = 20,
+    dexDivergenceRatio = 3,
+    maxConfirmWindowMs = 60_000,
+  } = params;
+
+  const isExtremeVsEntry = entryPriceUsd > 0 && impliedPriceUsd / entryPriceUsd >= extremeMultiple;
+  const divergesFromDex = dexPriceUsd > 0 && impliedPriceUsd / dexPriceUsd >= dexDivergenceRatio;
+  const wasAlreadyHigh =
+    priorConfirmedPriceUsd !== undefined &&
+    entryPriceUsd > 0 &&
+    priorConfirmedPriceUsd / entryPriceUsd >= extremeMultiple / 2;
+
+  if (!isExtremeVsEntry || !divergesFromDex || wasAlreadyHigh) {
+    pendingMap.delete(posId);
+    return { accepted: true, priceUsd: impliedPriceUsd };
+  }
+
+  const pending = pendingMap.get(posId);
+  const withinWindow = pending !== undefined && nowMs - pending.at <= maxConfirmWindowMs;
+  const agreesWithPending =
+    withinWindow &&
+    pending.priceUsd > 0 &&
+    impliedPriceUsd >= pending.priceUsd * 0.5 &&
+    impliedPriceUsd <= pending.priceUsd * 2.0;
+
+  if (agreesWithPending) {
+    pendingMap.delete(posId);
+    return { accepted: true, priceUsd: impliedPriceUsd };
+  }
+
+  pendingMap.set(posId, { priceUsd: impliedPriceUsd, at: nowMs });
+  const fallback =
+    priorConfirmedPriceUsd && priorConfirmedPriceUsd > 0 ? priorConfirmedPriceUsd : dexPriceUsd;
+  return {
+    accepted: false,
+    priceUsd: fallback,
+    heldReason: `extreme Jupiter mark $${impliedPriceUsd.toPrecision(4)} vs Dex $${dexPriceUsd.toPrecision(4)} awaiting 2nd sweep`,
+  };
+}
+
+/**
+ * Sanity check for paper-mode Jupiter exit quotes: rejects anomalous quotes that
+ * deviate > 3x from the sweep-implied gross SOL proceeds.
+ */
+export function isPaperFillQuoteSane(quotedSol: number, expectedGrossSol: number): boolean {
+  if (quotedSol < 0 || !Number.isFinite(quotedSol)) return false;
+  if (expectedGrossSol <= 0) return true;
+  return quotedSol >= expectedGrossSol / 3 && quotedSol <= expectedGrossSol * 3;
+}
+
+export type JupiterQuoteErrorKind = "rate_limit" | "permanent_no_route" | "transient";
+
+/**
+ * Separates transient Jupiter errors (network/timeout/5xx) and rate limits (429)
+ * from permanent routing failures (HTTP 400/404 / COULD_NOT_FIND_ANY_ROUTE).
+ */
+export function classifyJupiterQuoteError(message: string): JupiterQuoteErrorKind {
+  const m = message.toLowerCase();
+  if (m.includes("(429)") || m.includes("rate limit")) return "rate_limit";
+  if (
+    m.includes("(400)") ||
+    m.includes("(404)") ||
+    m.includes("could_not_find_any_route") ||
+    m.includes("no routes found") ||
+    m.includes("route not found")
+  ) {
+    return "permanent_no_route";
+  }
+  return "transient";
+}
+
+/**
+ * True when a position has exhausted its max-hold window and hit >= `threshold`
+ * consecutive permanent Jupiter no-route responses.
+ */
+export function shouldTriggerDeadRouteClose(params: {
+  consecutiveNoRoute: number;
+  openedAt: Date;
+  maxHoldMinutes: number;
+  nowMs?: number;
+  threshold?: number;
+}): boolean {
+  const threshold = params.threshold ?? 5;
+  const nowMs = params.nowMs ?? Date.now();
+  const heldMinutes = (nowMs - params.openedAt.getTime()) / 60_000;
+  return params.consecutiveNoRoute >= threshold && heldMinutes >= params.maxHoldMinutes;
+}
+
 export interface EntryDriftInput {
   queuedPriceUsd: number;
   queuedLiquidityUsd: number;

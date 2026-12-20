@@ -77,7 +77,7 @@ services:
       YELLOWSTONE_FILTER_MODE: ${YELLOWSTONE_FILTER_MODE:-pools}
       YELLOWSTONE_COMMITMENT: ${YELLOWSTONE_COMMITMENT:-confirmed}
       SNAPSHOT_INTERVAL_SECONDS: ${SNAPSHOT_INTERVAL_SECONDS:-15}
-      TRACKING_DURATION_HOURS: ${TRACKING_DURATION_HOURS:-6}
+      TRACKING_DURATION_HOURS: ${TRACKING_DURATION_HOURS:-24}
       GT_BASE_URL: ${GT_BASE_URL:-https://api.geckoterminal.com/api/v2}
       GT_MAX_CALLS_PER_MIN: ${GT_MAX_CALLS_PER_MIN:-20}
       GT_FAST_INTERVAL_SECONDS: ${GT_FAST_INTERVAL_SECONDS:-90}
@@ -103,10 +103,11 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v1}
+      COHORT: ${COHORT:-v4}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       DEFAULT_AUTO_TRADE_SOL: ${DEFAULT_AUTO_TRADE_SOL:-0.1}
       VET_SCAN_MS: ${VET_SCAN_MS:-60000}
+      EXP002_ENABLED: ${EXP002_ENABLED:-false}
     volumes:
       - ../packages/shield/models:/app/packages/shield/models:ro
     logging: *default-logging
@@ -127,15 +128,15 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v1}
+      COHORT: ${COHORT:-v4}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       WATCHER_POLL_MS: ${WATCHER_POLL_MS:-2000}
-      JUPITER_MARK_MS: ${JUPITER_MARK_MS:-5000}
+      JUPITER_MARK_MS: ${JUPITER_MARK_MS:-2000}
       WATCHER_GAP_SEC: ${WATCHER_GAP_SEC:-45}
       MAX_CONCURRENT_POSITIONS: ${MAX_CONCURRENT_POSITIONS:-4}
       MAX_TRADE_SOL: ${MAX_TRADE_SOL:-0.5}
       MAX_SNIPE_SOL: ${MAX_SNIPE_SOL:-0.15}
-      MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-3}
+      MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-10}
       MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-250}
       JITO_TIP_SOL: ${JITO_TIP_SOL:-0.001}
     volumes:
@@ -158,10 +159,10 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v1}
+      COHORT: ${COHORT:-v4}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       MAX_SNIPE_SOL: ${MAX_SNIPE_SOL:-0.15}
-      MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-3}
+      MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-10}
       MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-250}
       JITO_TIP_SOL: ${JITO_TIP_SOL:-0.001}
     volumes:
@@ -205,10 +206,12 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v1}
+      COHORT: ${COHORT:-v4}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       DASHBOARD_HOST: "0.0.0.0"
       DASHBOARD_PORT: ${DASHBOARD_PORT:-8787}
+    volumes:
+      - ../packages/shield/models:/app/packages/shield/models:ro
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8787}:${DASHBOARD_PORT:-8787}"
     logging: *default-logging

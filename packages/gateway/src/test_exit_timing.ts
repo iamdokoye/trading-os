@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { config } from "./config.js";
-import { impliedPriceUsdFromQuote, replayMissedWindow } from "./exit_pricing.js";
+import {
+  classifyJupiterQuoteError,
+  confirmExtremeJupiterMark,
+  impliedPriceUsdFromQuote,
+  isPaperFillQuoteSane,
+  replayMissedWindow,
+  shouldTriggerDeadRouteClose,
+  type ExtremeMarkPending,
+} from "./exit_pricing.js";
+import { shouldEmitRateLimitAlert } from "./db.js";
 import type { LiveMarketTick, OpenPositionState } from "./exit_analyzer.js";
 
 const t0 = new Date("2026-11-18T00:00:00Z");
@@ -53,6 +62,85 @@ assert.equal(impliedPriceUsdFromQuote(1, 0.1, 100, 0), 0);
   const r = replayMissedWindow(pos("exp-002-managed-5layer"), [tick(5, 1.2), tick(10, 1.25)], min(60));
   assert.equal(r.decision, null);
   assert.equal(r.state.peakPriceUsd, 1.25);
+}
+
+// Junk-quote guard: >= 20x spike diverging >= 3x from DexScreener requires 2nd sweep confirmation
+{
+  const pending = new Map<number, ExtremeMarkPending>();
+  const first = confirmExtremeJupiterMark({
+    posId: 7,
+    entryPriceUsd: 1.0,
+    impliedPriceUsd: 25.0,
+    dexPriceUsd: 1.2,
+    priorConfirmedPriceUsd: 1.15,
+    pendingMap: pending,
+    nowMs: 1000,
+  });
+  assert.equal(first.accepted, false);
+  assert.equal(first.priceUsd, 1.15);
+
+  const second = confirmExtremeJupiterMark({
+    posId: 7,
+    entryPriceUsd: 1.0,
+    impliedPriceUsd: 24.0, // within [0.5x, 2.0x] of 25.0
+    dexPriceUsd: 1.2,
+    priorConfirmedPriceUsd: 1.15,
+    pendingMap: pending,
+    nowMs: 3000,
+  });
+  assert.equal(second.accepted, true);
+  assert.equal(second.priceUsd, 24.0);
+  assert.equal(pending.has(7), false);
+
+  // When DexScreener agrees (< 3x divergence), >= 20x passes immediately
+  const agreed = confirmExtremeJupiterMark({
+    posId: 8,
+    entryPriceUsd: 1.0,
+    impliedPriceUsd: 22.0,
+    dexPriceUsd: 18.0,
+    pendingMap: pending,
+    nowMs: 4000,
+  });
+  assert.equal(agreed.accepted, true);
+  assert.equal(agreed.priceUsd, 22.0);
+}
+
+// Paper fill sanity + Jupiter error classification + dead-route + rate-limit alert throttling
+{
+  assert.equal(isPaperFillQuoteSane(0.15, 0.1), true);
+  assert.equal(isPaperFillQuoteSane(0.5, 0.1), false);
+  assert.equal(isPaperFillQuoteSane(0.02, 0.1), false);
+
+  assert.equal(classifyJupiterQuoteError("Jupiter sell quote failed (429): slow down"), "rate_limit");
+  assert.equal(
+    classifyJupiterQuoteError("Jupiter sell quote failed (400): COULD_NOT_FIND_ANY_ROUTE"),
+    "permanent_no_route"
+  );
+  assert.equal(classifyJupiterQuoteError("fetch timeout"), "transient");
+
+  assert.equal(
+    shouldTriggerDeadRouteClose({
+      consecutiveNoRoute: 5,
+      openedAt: t0,
+      maxHoldMinutes: 120,
+      nowMs: min(125).getTime(),
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerDeadRouteClose({
+      consecutiveNoRoute: 5,
+      openedAt: t0,
+      maxHoldMinutes: 120,
+      nowMs: min(60).getTime(),
+    }),
+    false
+  );
+
+  const tracker = new Map<string, number>();
+  assert.equal(shouldEmitRateLimitAlert("jupiter", 1000, 60_000, tracker), true);
+  assert.equal(shouldEmitRateLimitAlert("jupiter", 10_000, 60_000, tracker), false);
+  assert.equal(shouldEmitRateLimitAlert("jupiter", 62_000, 60_000, tracker), true);
 }
 
 console.log("✅ exit timing / pricing unit tests passed");

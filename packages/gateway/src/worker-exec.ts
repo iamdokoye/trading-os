@@ -62,9 +62,14 @@ import {
 } from "./exit_analyzer.js";
 import {
   checkEntryDrift,
+  classifyJupiterQuoteError,
+  confirmExtremeJupiterMark,
   impliedPriceUsdFromQuote,
+  isPaperFillQuoteSane,
   replayMissedWindow,
   shouldRefreshJupiterMark,
+  shouldTriggerDeadRouteClose,
+  type ExtremeMarkPending,
 } from "./exit_pricing.js";
 import { auditToken } from "./gatekeeper.js";
 import { resolveToken } from "./parser.js";
@@ -77,6 +82,27 @@ import {
   type ShieldFeatures,
 } from "./shield.js";
 import { getWalletBalances, scanWalletForNewBuys } from "./wallet.js";
+
+/**
+ * Strategies already Gatekeeper-audited and Predictive-Shield-vetted upstream
+ * (via `vetAndEnqueueSignal` or `worker-snipe`) so `bot3-exec` avoids duplicate
+ * RPC/Jupiter round-trip probes and duplicate `shield_predictions` rows.
+ */
+export const SHIELDED_UPSTREAM_STRATEGIES = new Set([
+  "exp-001",
+  "exp-003",
+  "exp-004",
+  "snipe_migration",
+]);
+
+export function shouldRunExecPreEntryShield(strategy: string): boolean {
+  return (
+    strategy !== "exp-002" &&
+    strategy !== "exp-002-protocol-6h" &&
+    strategy !== "manual_tg" &&
+    !SHIELDED_UPSTREAM_STRATEGIES.has(strategy)
+  );
+}
 
 interface DexLivePair {
   chainId: string;
@@ -179,14 +205,20 @@ async function calculateRealisticExitSol(
           slipBps
         );
         const quotedSol = Number(quote.outAmount) / LAMPORTS_PER_SOL;
-        const jupImpactPct = Number(quote.priceImpactPct || 0) * 100;
-        const netSol = Math.max(0, Number((quotedSol - tipSol).toFixed(6)));
-        return {
-          netSol,
-          jupiterImpactPct: Number(jupImpactPct.toFixed(4)),
-          cpImpactPct,
-          source: "jupiter_live",
-        };
+        if (!isPaperFillQuoteSane(quotedSol, grossSol)) {
+          console.warn(
+            `[bot-3] Discarding anomalous paper Jupiter quote for #${pos.id} ${pos.symbol}: quoted=${quotedSol.toFixed(4)} SOL vs mark=${grossSol.toFixed(4)} SOL — falling back to depth model`
+          );
+        } else {
+          const jupImpactPct = Number(quote.priceImpactPct || 0) * 100;
+          const netSol = Math.max(0, Number((quotedSol - tipSol).toFixed(6)));
+          return {
+            netSol,
+            jupiterImpactPct: Number(jupImpactPct.toFixed(4)),
+            cpImpactPct,
+            source: "jupiter_live",
+          };
+        }
       }
     } catch {
       // Fall through cleanly to constant-product depth model
@@ -560,13 +592,7 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
   // 1b. Predictive Shield pre-entry check (never bypasses Gatekeeper; protects against rugs/spoofs)
   // Skipped for: the exp-002 experiment (both arms must enter on identical signals so the A/B stays clean),
   // manual trades, and strategies already shield-vetted upstream by vetAndEnqueueSignal with real features.
-  const shieldedUpstream = new Set(["exp-001", "exp-003", "snipe_migration"]);
-  if (
-    job.strategy !== "exp-002" &&
-    job.strategy !== "exp-002-protocol-6h" &&
-    job.strategy !== "manual_tg" &&
-    !shieldedUpstream.has(job.strategy)
-  ) {
+  if (shouldRunExecPreEntryShield(job.strategy)) {
     // Real inputs only: resolve the live token and run the Gatekeeper audit (authorities, holders, LP).
     const resolvedForShield = await resolveToken(job.mint);
     if (!resolvedForShield) {
@@ -832,6 +858,8 @@ async function handleExecJob(job: ExecJobPayload): Promise<void> {
 // are therefore marked off a live Jupiter sell quote of the remaining tokens (the realizable
 // value). DexScreener remains the fallback and the source of liquidity / order-flow data.
 const markCache = new Map<number, { at: number; priceUsd: number }>();
+const extremeMarkPending = new Map<number, ExtremeMarkPending>();
+const noRouteFailures = new Map<number, number>();
 const liveExitFailures = new Map<number, number>();
 const liveExitAlertAt = new Map<number, number>();
 const MAX_EMERGENCY_SELL_FAILS = 5;
@@ -858,19 +886,69 @@ async function withJupiterMark(
       (BigInt(pos.rawTokensHeld) * BigInt(Math.round(pos.remainingPct * 100))) / BigInt(10000);
     if (rawSell <= BigInt(0)) return dexTick;
     const quote = await getJupiterSellQuote(pos.mintAddress, rawSell.toString(), config.maxSlippageBps);
+    noRouteFailures.delete(pos.id);
     const quotedSol = Number(quote.outAmount) / LAMPORTS_PER_SOL;
     const implied = impliedPriceUsdFromQuote(pos.entryPriceUsd, pos.entrySol, pos.remainingPct, quotedSol);
     if (implied <= 0) return dexTick;
 
-    markCache.set(pos.id, { at: nowMs, priceUsd: implied });
-    const divergencePct = ((implied - tick.priceUsd) / tick.priceUsd) * 100;
+    const guard = confirmExtremeJupiterMark({
+      posId: pos.id,
+      entryPriceUsd: pos.entryPriceUsd,
+      impliedPriceUsd: implied,
+      dexPriceUsd: tick.priceUsd,
+      priorConfirmedPriceUsd: cached?.priceUsd,
+      pendingMap: extremeMarkPending,
+      nowMs,
+    });
+    if (!guard.accepted) {
+      console.warn(`[bot-3] Junk-quote guard #${pos.id} ${pos.symbol}: ${guard.heldReason}`);
+      return {
+        ...tick,
+        priceUsd: guard.priceUsd,
+        priceSource: cached ? "jupiter_quote" : "dexscreener",
+      };
+    }
+
+    markCache.set(pos.id, { at: nowMs, priceUsd: guard.priceUsd });
+    const divergencePct = ((guard.priceUsd - tick.priceUsd) / tick.priceUsd) * 100;
     if (Math.abs(divergencePct) >= 10) {
       console.warn(
-        `[bot-3] Price divergence #${pos.id} ${pos.symbol}: Jupiter-implied $${implied.toPrecision(4)} vs Dex $${tick.priceUsd.toPrecision(4)} (${divergencePct.toFixed(1)}%)`
+        `[bot-3] Price divergence #${pos.id} ${pos.symbol}: Jupiter-implied $${guard.priceUsd.toPrecision(4)} vs Dex $${tick.priceUsd.toPrecision(4)} (${divergencePct.toFixed(1)}%)`
       );
     }
-    return { ...tick, priceUsd: implied, priceSource: "jupiter_quote" };
-  } catch {
+    return { ...tick, priceUsd: guard.priceUsd, priceSource: "jupiter_quote" };
+  } catch (err) {
+    const kind = classifyJupiterQuoteError((err as Error).message || "");
+    if (kind === "permanent_no_route") {
+      const fails = (noRouteFailures.get(pos.id) ?? 0) + 1;
+      noRouteFailures.set(pos.id, fails);
+      const effectiveMaxHold =
+        classifySleeve(pos.strategy) === "snipe"
+          ? Math.min(config.maxHoldMinutes, 120)
+          : config.maxHoldMinutes;
+      if (
+        shouldTriggerDeadRouteClose({
+          consecutiveNoRoute: fails,
+          openedAt: pos.openedAt,
+          maxHoldMinutes: effectiveMaxHold,
+          nowMs,
+        })
+      ) {
+        if (pos.mode === "paper") {
+          console.warn(
+            `[bot-3] Dead-route write-off #${pos.id} ${pos.symbol}: ${fails} consecutive Jupiter no-route errors past ${effectiveMaxHold}m hold`
+          );
+          return { ...tick, priceUsd: 0, liquidityUsd: 0, priceSource: "dexscreener" };
+        }
+        const lastAlert = liveExitAlertAt.get(pos.id) ?? 0;
+        if (nowMs - lastAlert > 5 * 60_000) {
+          liveExitAlertAt.set(pos.id, nowMs);
+          void publishAlert(
+            `⚠️ *PERMANENT NO-ROUTE* — *${pos.symbol}* (#${pos.id})\n• ${fails} consecutive Jupiter no-route responses past ${effectiveMaxHold}m hold; manual wallet check advised.`
+          );
+        }
+      }
+    }
     return dexTick; // Jupiter unavailable: degrade to Dex price rather than stalling exits
   }
 }
@@ -1554,7 +1632,9 @@ async function main(): Promise<void> {
   ]);
 }
 
-main().catch((err) => {
-  console.error("[bot-3] Fatal error:", err);
-  process.exit(1);
-});
+if (process.argv[1]?.endsWith("worker-exec.ts") || process.argv[1]?.endsWith("worker-exec.js")) {
+  main().catch((err) => {
+    console.error("[bot-3] Fatal error:", err);
+    process.exit(1);
+  });
+}

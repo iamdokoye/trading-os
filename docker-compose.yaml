@@ -3,7 +3,7 @@
 # Coolify Settings:
 #   - Build Pack: Docker Compose
 #   - Base Directory: /
-#   - Docker Compose Location: /docker-compose.coolify.yml
+#   - Docker Compose Location: /docker-compose.yaml
 #   - Domains (for bot-tg service only): https://your-dashboard-domain.com:8787
 #
 # Required Env Vars in Coolify UI:

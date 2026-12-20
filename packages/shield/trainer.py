@@ -166,6 +166,18 @@ def extract_metadata_features(
     }
 
 
+def merge_prediction_metadata(
+    meta_feats: dict[str, float],
+    pred_feats: dict[str, Any],
+) -> dict[str, float]:
+    """Backfills missing token metadata/text signals from Gateway's logged pre-entry prediction."""
+    merged = dict(meta_feats)
+    for meta_key in ("has_socials", "has_unicode_spoof", "copycat_ticker_count", "symbol_hype_score"):
+        if meta_key in pred_feats:
+            merged[meta_key] = max(merged.get(meta_key, 0.0), float(pred_feats[meta_key] or 0.0))
+    return merged
+
+
 def compute_weight_deltas(
     prev_heads: dict[str, Any],
     new_heads: dict[str, Any],
@@ -419,9 +431,7 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
             lp_ok = float(pred_feats["lp_burned_or_locked"]) if "lp_burned_or_locked" in pred_feats else (
                 0.0 if "lp_not_locked" in gk_fail else (1.0 if cur["lp_burned_or_locked"] else 0.0)
             )
-            merged_meta = dict(meta_feats)
-            if "has_socials" in pred_feats:
-                merged_meta["has_socials"] = max(merged_meta["has_socials"], float(pred_feats["has_socials"] or 0.0))
+            merged_meta = merge_prediction_metadata(meta_feats, pred_feats)
 
             seen_sample_keys.add(sample_key)
             samples.append({

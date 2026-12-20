@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { evaluateExitDecision, type OpenPositionState } from "./exit_analyzer.js";
 import { analyzeSlotClustering, extractGatekeeperFlags, type GatekeeperReport } from "./gatekeeper.js";
 import {
+  buildShieldFeaturesFromToken,
   clearStaticShieldCache,
   computeHistoryFeatures,
   extractTokenTextSignals,
@@ -10,6 +11,7 @@ import {
   scoreWithShield,
   type ShieldFeatures,
 } from "./shield.js";
+import { shouldRunExecPreEntryShield } from "./worker-exec.js";
 import {
   evaluateCompressionBreakout,
   evaluateExp001Confluence,
@@ -697,6 +699,59 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     }),
     true
   );
+}
+
+// Exec pre-entry shield skip guard: upstream-vetted strategies (including exp-004) are not double-vetted
+{
+  assert.equal(shouldRunExecPreEntryShield("exp-001"), false);
+  assert.equal(shouldRunExecPreEntryShield("exp-003"), false);
+  assert.equal(shouldRunExecPreEntryShield("exp-004"), false);
+  assert.equal(shouldRunExecPreEntryShield("snipe_migration"), false);
+  assert.equal(shouldRunExecPreEntryShield("exp-002"), false);
+  assert.equal(shouldRunExecPreEntryShield("exp-002-protocol-6h"), false);
+  assert.equal(shouldRunExecPreEntryShield("manual_tg"), false);
+  assert.equal(shouldRunExecPreEntryShield("copy_trade"), true);
+}
+
+// Shield train/serve alignment: missing Gatekeeper top10ExclVaultPct defaults to 0 (matching trainer.py/scorer.py)
+{
+  const tokenStub: ResolvedToken = {
+    inputAddress: "MintAlign1111111111111111111111111111111111",
+    sourceType: "raw_text",
+    mint: "MintAlign1111111111111111111111111111111111",
+    poolAddress: "PoolAlign1111111111111111111111111111111111",
+    venue: "pumpswap",
+    symbol: "ALIGN",
+    name: "Align Token",
+    priceUsd: 0.01,
+    liquidityUsd: 25_000,
+    fdvUsd: 100_000,
+    volume1hUsd: 10_000,
+    isBondingCurve: false,
+    pairCreatedAt: new Date(Date.now() - 3600_000),
+    dexScreenerUrl: null,
+    rawPair: null,
+  };
+  const missingReport = buildShieldFeaturesFromToken(tokenStub);
+  assert.equal(missingReport.top_10_holder_pct, 0);
+
+  const nullTop10 = buildShieldFeaturesFromToken(tokenStub, {
+    passed: true,
+    checkedAt: new Date(),
+    latencyMs: 10,
+    mintAuthorityRevoked: true,
+    freezeAuthorityRevoked: true,
+    tokenProgram: "spl-token",
+    dangerousExtensions: [],
+    supply: 1_000_000,
+    top10ExclVaultPct: null,
+    poolAgeMinutes: 60,
+    rugCheck: { status: "ok", score: 0, risks: [] },
+    honeypotCheck: { status: "safe", buyOk: true, sellOk: true, roundTripLossPct: 0.5, reason: "OK" },
+    failures: [],
+    warnings: [],
+  });
+  assert.equal(nullTop10.top_10_holder_pct, 0);
 }
 
 console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

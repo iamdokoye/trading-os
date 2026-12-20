@@ -205,7 +205,7 @@ export function buildShieldFeaturesFromToken(
     vol_5m_to_liq_ratio: Math.min(20, vol5m / liq),
     buys_sells_imbalance: (buys - sells) / (buys + sells + 1),
     tx_velocity_5m: Math.min(500, buys + sells),
-    top_10_holder_pct: report?.top10ExclVaultPct ?? 15,
+    top_10_holder_pct: report?.top10ExclVaultPct ?? 0,
     mint_revoked: report?.mintAuthorityRevoked === false ? 0 : 1,
     freeze_revoked: report?.freezeAuthorityRevoked === false ? 0 : 1,
     lp_burned_or_locked: report?.passed === false && report.failures.some((f) => f.includes("LP")) ? 0 : 1,

@@ -9,6 +9,7 @@ from packages.shield.trainer import (
     compute_weight_deltas,
     extract_metadata_features,
     fit_l2_logistic,
+    merge_prediction_metadata,
     predict_logistic,
 )
 
@@ -62,3 +63,22 @@ def test_compute_weight_deltas_ranks_largest_changes():
     assert deltas["is_rug"][0]["feature"] == FEATURE_NAMES[0]
     assert deltas["is_rug"][0]["delta"] == 0.8
     assert deltas["is_rug"][1]["feature"] == FEATURE_NAMES[1]
+
+
+def test_merge_prediction_metadata_backfills_missing_ws_fields():
+    # Simulate PumpPortal migration lacking symbol/name/socials at registration time
+    empty_meta = extract_metadata_features(None, None, {}, copycat_count=0)
+    assert empty_meta == {
+        "has_socials": 0.0,
+        "has_unicode_spoof": 0.0,
+        "copycat_ticker_count": 0.0,
+        "symbol_hype_score": 0.0,
+    }
+    pred_feats = {
+        "has_socials": 1.0,
+        "has_unicode_spoof": 1.0,
+        "copycat_ticker_count": 4.0,
+        "symbol_hype_score": 2.0,
+    }
+    merged = merge_prediction_metadata(empty_meta, pred_feats)
+    assert merged == pred_feats

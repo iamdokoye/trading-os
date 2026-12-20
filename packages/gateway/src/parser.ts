@@ -1,4 +1,5 @@
 import { PublicKey } from "@solana/web3.js";
+import { publishRateLimitAlert } from "./db.js";
 
 // Word-bounded Base58 regex: excludes 87-88 char transaction signatures and prevents substring matches
 const BASE58_CANDIDATE_REGEX = /\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/g;
@@ -111,6 +112,10 @@ async function fetchDexScreenerJson(url: string): Promise<{ pairs?: DexPairSumma
       signal: AbortSignal.timeout(5000),
       headers: { Accept: "application/json" },
     });
+    if (resp.status === 429) {
+      void publishRateLimitAlert("dexscreener", "DexScreener API rate limited (HTTP 429)");
+      return null;
+    }
     if (!resp.ok) return null;
     return (await resp.json()) as { pairs?: DexPairSummary[] };
   } catch {

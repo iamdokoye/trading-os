@@ -20,6 +20,7 @@ import websockets
 from .config import config
 from .db import is_valid_solana_address, record_collector_gap, register_migration
 from .gt_collector import GeckoTerminalClient, normalize_venue
+from .redis_buffer import LaunchTimestampCache, RedisPublishBuffer
 
 logger = logging.getLogger("recorder.migration_listener")
 
@@ -34,6 +35,8 @@ class MigrationListener:
         self.db_pool = db_pool
         self.redis = redis_client
         self.gt_client = gt_client
+        self._redis_buffer = RedisPublishBuffer(redis_client)
+        self.launch_cache = LaunchTimestampCache()
         self._running = False
         self._last_event_time = time.monotonic()
         self._disconnected_at: float | None = None
@@ -69,9 +72,9 @@ class MigrationListener:
                             )
                         self._disconnected_at = None
 
-                    sub_payload = {"method": "subscribeMigration"}
-                    await ws.send(json.dumps(sub_payload))
-                    logger.info("Subscribed to 'subscribeMigration' stream.")
+                    await ws.send(json.dumps({"method": "subscribeNewToken"}))
+                    await ws.send(json.dumps({"method": "subscribeMigration"}))
+                    logger.info("Subscribed to 'subscribeNewToken' and 'subscribeMigration' streams.")
                     backoff = 1.0
 
                     async for message in ws:
@@ -138,6 +141,11 @@ class MigrationListener:
             return
 
         assert pool_address is not None
+        fill_seconds = self.launch_cache.fill_seconds(mint, migrated_at)
+        enriched_meta = dict(raw_data)
+        if fill_seconds is not None:
+            enriched_meta["bonding_curve_fill_seconds"] = fill_seconds
+
         inserted = await register_migration(
             pool=self.db_pool,
             mint=mint,
@@ -147,19 +155,20 @@ class MigrationListener:
             name=name,
             migrated_at=migrated_at,
             initial_liquidity_usd=initial_liq,
-            metadata=raw_data,
+            metadata=enriched_meta,
         )
 
         if inserted:
             logger.info(
-                "New migration tracked: %s (%s) -> pool %s (%s)",
+                "New migration tracked: %s (%s) -> pool %s (%s)%s",
                 symbol or mint[:8],
                 mint,
                 pool_address,
                 venue,
+                f" [fill={fill_seconds:.0f}s]" if fill_seconds is not None else "",
             )
             if self.redis:
-                await self.redis.publish(
+                await self._redis_buffer.publish(
                     "trading_os:migrations",
                     json.dumps({
                         "mint": mint,
@@ -168,6 +177,7 @@ class MigrationListener:
                         "symbol": symbol,
                         "name": name,
                         "migrated_at": migrated_at.isoformat(),
+                        "bonding_curve_fill_seconds": fill_seconds,
                     }),
                 )
 
@@ -180,6 +190,16 @@ class MigrationListener:
 
             mint = data.get("mint")
             if not is_valid_solana_address(mint):
+                return
+
+            # Record Pump.fun creation timestamps from subscribeNewToken so later
+            # migrations compute bonding_curve_fill_seconds; never register unmigrated
+            # bonding-curve tokens as migrated pools.
+            tx_type = data.get("txType")
+            if tx_type == "create":
+                self.launch_cache.record(mint)
+                return
+            if tx_type is not None and tx_type != "migrate":
                 return
 
             # PumpPortal's `pool` field is typically a venue slug ('pump-amm', 'raydium-cpmm'),

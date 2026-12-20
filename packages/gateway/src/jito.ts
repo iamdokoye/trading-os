@@ -5,6 +5,7 @@ import {
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { config } from "./config.js";
+import { publishRateLimitAlert } from "./db.js";
 import { solanaConnection } from "./gatekeeper.js";
 import { getWalletBalances } from "./wallet.js";
 
@@ -257,6 +258,9 @@ export async function getJupiterBuyQuote(
 
   if (!resp.ok) {
     const errText = await resp.text();
+    if (resp.status === 429) {
+      void publishRateLimitAlert("jupiter", `Buy quote rate limited (HTTP 429) for ${outputMint.slice(0, 8)}...`);
+    }
     throw new Error(`Jupiter quote failed (${resp.status}): ${errText.slice(0, 150)}`);
   }
 
@@ -285,6 +289,9 @@ export async function getJupiterSellQuote(
 
   if (!resp.ok) {
     const errText = await resp.text();
+    if (resp.status === 429) {
+      void publishRateLimitAlert("jupiter", `Sell quote rate limited (HTTP 429) for ${inputMint.slice(0, 8)}...`);
+    }
     throw new Error(`Jupiter sell quote failed (${resp.status}): ${errText.slice(0, 150)}`);
   }
 

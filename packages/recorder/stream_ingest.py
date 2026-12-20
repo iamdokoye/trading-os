@@ -37,6 +37,7 @@ from .db import (
     upsert_stream_checkpoint,
     validate_provenance_source,
 )
+from .redis_buffer import RedisPublishBuffer
 from .reserves import extract_reserve_observations
 from .swap_decoder import (
     METEORA_DLMM_PROGRAM_ID,
@@ -559,6 +560,7 @@ class YellowstoneStreamIngestor:
         self._pending_slot_txs: dict[int, list[tuple[bytes, datetime]]] = defaultdict(list)
         self._dirty_buckets_1m: set[tuple[str, datetime]] = set()
         self._velocity_pub_at: dict[str, float] = {}
+        self._redis_buffer = RedisPublishBuffer(redis_client)
         self._dirty_buckets_5m: set[tuple[str, datetime]] = set()
         self._gap_windows: list[tuple[datetime, datetime]] = []
         self._last_checkpoint_slot: int | None = None
@@ -946,20 +948,17 @@ class YellowstoneStreamIngestor:
                 now_mono = time.monotonic()
                 if now_mono - self._velocity_pub_at.get(ev.base_mint, 0.0) >= 5.0:
                     self._velocity_pub_at[ev.base_mint] = now_mono
-                    try:
-                        await self.redis.publish(
-                            "events:swaps:velocity",
-                            json.dumps({
-                                "mint": ev.base_mint,
-                                "pool": ev.pool_address,
-                                "venue": venue_name,
-                                "quote_amount": float(ev.quote_amount),
-                                "price_usd": float(ev.price_usd or 0),
-                                "slot": ev.slot,
-                            }),
-                        )
-                    except Exception:
-                        pass
+                    await self._redis_buffer.publish(
+                        "events:swaps:velocity",
+                        json.dumps({
+                            "mint": ev.base_mint,
+                            "pool": ev.pool_address,
+                            "venue": venue_name,
+                            "quote_amount": float(ev.quote_amount),
+                            "price_usd": float(ev.price_usd or 0),
+                            "slot": ev.slot,
+                        }),
+                    )
 
     async def finalize_ready_buckets(self, now_utc: datetime | None = None) -> tuple[int, int]:
         """Finalize closed 1m and 5m buckets past the configured delay from raw ``swap_events``."""
