@@ -56,6 +56,7 @@ import {
 } from "./jito.js";
 import {
   evaluatorFor,
+  type ExitActionType,
   type ExitDecision,
   type LiveMarketTick,
   type OpenPositionState,
@@ -116,9 +117,27 @@ interface DexLivePair {
   priceChange?: { m5?: number };
 }
 
-function exitTipForPosition(pos: OpenPositionState): number {
+/**
+ * Action-tiered Jito exit tip so micro-size snipes aren't bled by paying ~1.5% per exit leg
+ * on routine take-profits and time exits, while emergencies keep fast priority landing.
+ */
+export function exitTipForPosition(
+  pos: Pick<OpenPositionState, "strategy" | "entrySol">,
+  action?: ExitActionType
+): number {
+  const isEmergency = action === "LIQ_DRAIN_EXIT" || action === "PREDICTIVE_DUMP_EXIT";
+  const isRoutine = action === "PARTIAL_TP" || action === "TIME_EXIT";
   if (classifySleeve(pos.strategy) === "snipe") {
-    return Math.min(config.jitoTipSol, Math.max(0.0003, Number((pos.entrySol * 0.015).toFixed(4))));
+    if (isRoutine) {
+      return Math.min(config.jitoTipSol, 0.00015);
+    }
+    if (isEmergency) {
+      return Math.min(config.jitoTipSol, Math.max(0.0003, Number((pos.entrySol * 0.01).toFixed(4))));
+    }
+    return Math.min(config.jitoTipSol, Math.max(0.0002, Number((pos.entrySol * 0.006).toFixed(5))));
+  }
+  if (isRoutine) {
+    return Math.min(config.jitoTipSol, 0.0003);
   }
   return config.jitoTipSol;
 }
@@ -1319,6 +1338,9 @@ async function runWatcherTick(): Promise<void> {
           pos.peakPriceUsd > 0
             ? Math.max(0, ((pos.peakPriceUsd - tick.priceUsd) / pos.peakPriceUsd) * 100)
             : 0;
+        const txVel = Math.min(500, tick.buys5m + tick.sells5m);
+        const avgTxUsd = tick.buys5m + tick.sells5m > 0 ? tick.volume5mUsd / (tick.buys5m + tick.sells5m) : 0;
+        const logAvgTx = Math.log1p(Math.max(0, avgTxUsd));
         const midFeatures: ShieldFeatures = {
           log_liq_usd: Math.log1p(Math.max(0, tick.liquidityUsd)),
           ...staticShield,
@@ -1329,7 +1351,11 @@ async function runWatcherTick(): Promise<void> {
           vol_1h_to_liq_ratio: Math.min(50, (tick.volume5mUsd * 12) / liqSafe),
           vol_5m_to_liq_ratio: Math.min(20, tick.volume5mUsd / liqSafe),
           buys_sells_imbalance: (tick.buys5m - tick.sells5m) / (tick.buys5m + tick.sells5m + 1),
-          tx_velocity_5m: Math.min(500, tick.buys5m + tick.sells5m),
+          tx_velocity_5m: txVel,
+          log_avg_tx_usd: logAvgTx,
+          buy_sell_ratio: Math.min(20, tick.buys5m / Math.max(1, tick.sells5m)),
+          log_curve_fill_sec: 0,
+          vel_x_avg_tx: Math.log1p(txVel) * logAvgTx,
         };
         tick.shieldScore = scoreWithShield(midFeatures);
         const lastLog = lastMidShieldLogAt.get(pos.id) ?? 0;
@@ -1383,7 +1409,7 @@ async function runWatcherTick(): Promise<void> {
       tick.liquidityUsd,
       isEmergency,
       !isReplay, // historical exits can't use a live quote: price them off the snapshot via the depth model
-      { jitoTipSol: exitTipForPosition(pos) }
+      { jitoTipSol: exitTipForPosition(pos, decision.action) }
     );
 
     if (exitPricing.liveError) {

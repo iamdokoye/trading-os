@@ -21,8 +21,10 @@ import {
   dbPool,
   ensureSchema,
   getRecentSymbolCollisionCount,
+  getTokenLaunchContext,
   recordGatekeeperAudit,
   redis,
+  type TokenLaunchContext,
 } from "./db.js";
 import { resolveToken, type ResolvedToken } from "./parser.js";
 import { auditToken, extractGatekeeperFlags } from "./gatekeeper.js";
@@ -35,8 +37,75 @@ import {
 import { vetAndEnqueueSignal } from "./strategy_common.js";
 
 export const SNIPE_MIN_LIQUIDITY_USD = 25_000;
+export const SNIPE_MIN_VOLUME_5M_USD = 5_000;
+export const SNIPE_MIN_AVG_TX_USD = 25;
+export const SNIPE_MIN_SELLS_5M = 5;
+export const SNIPE_SPOOF_RATIO_CAP = 8.0;
+export const SNIPE_SPOOF_AVG_TX_FLOOR_USD = 50;
 export const SNIPE_MAX_RUG_PROB = 0.48;
 export const SNIPE_MIN_WINNER_2X_PROB = 0.22;
+export const SNIPE_MIN_WINNER_30M_PROB = 0.25;
+export const SNIPE_MIN_CURVE_FILL_SEC = 20;
+export const SNIPE_MAX_CURVE_FILL_SEC = 12 * 3600;
+
+export interface LaunchContextGate {
+  allowed: boolean;
+  scoreDelta: number;
+  reason: string;
+}
+
+/**
+ * Pure launch-forensics filter using Pump.fun bonding-curve fill timing and creator history:
+ *  - Blocks sub-20s instant fills (coordinated insider bundle graduations)
+ *  - Blocks >12h stale zombie graduations
+ *  - Blocks serial rugger deployers (>=2 prior rugged tokens, 0 winners)
+ *  - Rewards clean repeat deployers and organic 1m–30m curve fill timing
+ */
+export function evaluateLaunchContext(ctx: TokenLaunchContext): LaunchContextGate {
+  if (ctx.creatorPriorRugs >= 2 && ctx.creatorPriorWinners === 0) {
+    return {
+      allowed: false,
+      scoreDelta: 0,
+      reason: `Serial rugger creator (${ctx.creatorPriorRugs} prior rugs / ${ctx.creatorPriorTokens} tokens)`,
+    };
+  }
+  if (ctx.bondingCurveFillSeconds !== null) {
+    if (ctx.bondingCurveFillSeconds < SNIPE_MIN_CURVE_FILL_SEC) {
+      return {
+        allowed: false,
+        scoreDelta: 0,
+        reason: `Instant coordinated curve fill (${ctx.bondingCurveFillSeconds.toFixed(1)}s < ${SNIPE_MIN_CURVE_FILL_SEC}s)`,
+      };
+    }
+    if (ctx.bondingCurveFillSeconds > SNIPE_MAX_CURVE_FILL_SEC) {
+      return {
+        allowed: false,
+        scoreDelta: 0,
+        reason: `Stale zombie curve fill (${(ctx.bondingCurveFillSeconds / 3600).toFixed(1)}h > 12h)`,
+      };
+    }
+  }
+
+  let scoreDelta = 0;
+  const notes: string[] = [];
+  if (ctx.creatorPriorWinners >= 1 && ctx.creatorPriorRugs === 0) {
+    scoreDelta += 8;
+    notes.push(`clean_creator(${ctx.creatorPriorWinners}W)`);
+  }
+  if (
+    ctx.bondingCurveFillSeconds !== null &&
+    ctx.bondingCurveFillSeconds >= 60 &&
+    ctx.bondingCurveFillSeconds <= 1800
+  ) {
+    scoreDelta += 5;
+    notes.push(`organic_fill(${Math.round(ctx.bondingCurveFillSeconds)}s)`);
+  }
+  return {
+    allowed: true,
+    scoreDelta,
+    reason: notes.length > 0 ? notes.join(", ") : "launch_context_ok",
+  };
+}
 
 export interface SnipeEligibility {
   eligible: boolean;
@@ -51,6 +120,7 @@ export interface SnipeEligibility {
 export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
   const buys5m = token.rawPair?.txns?.m5?.buys ?? 0;
   const sells5m = token.rawPair?.txns?.m5?.sells ?? 0;
+  const vol5mUsd = token.rawPair?.volume?.m5 ?? 0;
   const liq = token.liquidityUsd;
   const priceChange5m = token.rawPair?.priceChange?.m5 ?? 0;
 
@@ -63,9 +133,33 @@ export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
   if (buys5m < 30) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Low 5m buy velocity (${buys5m} < 30)` };
   }
+  if (sells5m < SNIPE_MIN_SELLS_5M) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `One-sided flow (${sells5m} sells < ${SNIPE_MIN_SELLS_5M} min two-way activity)` };
+  }
   const ratio = buys5m / Math.max(1, sells5m);
   if (ratio < 1.8) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Buy/sell ratio ${ratio.toFixed(2)} < 1.80` };
+  }
+  if (vol5mUsd < SNIPE_MIN_VOLUME_5M_USD) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Low 5m volume ($${Math.round(vol5mUsd)} < $${SNIPE_MIN_VOLUME_5M_USD.toLocaleString("en-US")})` };
+  }
+  const totalTxns5m = buys5m + sells5m;
+  const avgTxUsd = totalTxns5m > 0 ? vol5mUsd / totalTxns5m : 0;
+  if (avgTxUsd < SNIPE_MIN_AVG_TX_USD) {
+    return {
+      eligible: false,
+      dynamicJitoTipSol: config.jitoTipSol,
+      score: 0,
+      reason: `Micro-tx bump-bot flow ($${avgTxUsd.toFixed(1)}/tx < $${SNIPE_MIN_AVG_TX_USD} floor)`,
+    };
+  }
+  if (ratio > SNIPE_SPOOF_RATIO_CAP && avgTxUsd < SNIPE_SPOOF_AVG_TX_FLOOR_USD) {
+    return {
+      eligible: false,
+      dynamicJitoTipSol: config.jitoTipSol,
+      score: 0,
+      reason: `Spoofed buy ratio (${ratio.toFixed(1)}x > ${SNIPE_SPOOF_RATIO_CAP}x at $${avgTxUsd.toFixed(1)}/tx)`,
+    };
   }
   if (priceChange5m < -15) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Already dumping (${priceChange5m.toFixed(1)}% in 5m)` };
@@ -75,18 +169,19 @@ export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
   }
 
   const score = Math.min(100, Math.round(45 + Math.min(25, buys5m * 0.5) + Math.min(30, (ratio - 1) * 15)));
-  // Keep priority tip proportional to micro snipe size (~0.0005–0.0012 SOL) so fee drag stays <= 2%
-  const dynamicJitoTipSol = Number(Math.min(0.0012, Math.max(0.0005, 0.0005 + (score / 100) * 0.0007)).toFixed(4));
+  // Keep priority tip proportional to micro snipe size (~0.0004–0.0008 SOL) so entry fee drag stays low
+  const dynamicJitoTipSol = Number(Math.min(0.0008, Math.max(0.0004, 0.0004 + (score / 100) * 0.0004)).toFixed(4));
 
   return {
     eligible: true,
     dynamicJitoTipSol,
     score,
-    reason: `Velocity pass (buys=${buys5m}, sells=${sells5m}, ratio=${ratio.toFixed(2)}x, liq=$${Math.round(liq)})`,
+    reason: `Velocity pass (buys=${buys5m}, sells=${sells5m}, ratio=${ratio.toFixed(2)}x, avgTx=$${avgTxUsd.toFixed(0)}, liq=$${Math.round(liq)})`,
   };
 }
 
 const snipedOrChecked = new Map<string, number>();
+const launchHints = new Map<string, { bondingCurveFillSeconds: number | null; creatorWallet: string | null }>();
 
 async function processSnipeCandidate(mint: string): Promise<void> {
   const now = Date.now();
@@ -115,8 +210,20 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     return;
   }
 
-  // Run rapid Gatekeeper once (strict fail-closed honeypot + on-chain authority/ext checks) and pass to vetAndEnqueueSignal
-  const audit = await auditToken(resolved, { requireHoneypotVerified: true });
+  const launchCtx = await getTokenLaunchContext(resolved.mint, launchHints.get(resolved.mint));
+  const launchGate = evaluateLaunchContext(launchCtx);
+  if (!launchGate.allowed) {
+    snipedOrChecked.set(mint, now + 10 * 60 * 1000);
+    console.log(`[bot-4:snipe] Launch forensics blocked ${resolved.symbol}: ${launchGate.reason}`);
+    return;
+  }
+
+  // Run rapid Gatekeeper once (strict fail-closed honeypot, slot-0 bundle, top-10 concentration, and authority checks)
+  const audit = await auditToken(resolved, {
+    requireHoneypotVerified: true,
+    requireBundleCheck: true,
+    enforceTop10Cap: true,
+  });
   const gkFlags = extractGatekeeperFlags(audit);
   void recordGatekeeperAudit({
     mintAddress: resolved.mint,
@@ -142,11 +249,18 @@ async function processSnipeCandidate(mint: string): Promise<void> {
 
   const copycatCount = await getRecentSymbolCollisionCount(resolved.symbol, resolved.mint);
   const history = await loadHistoryShieldFeatures(resolved.mint);
-  const features = buildShieldFeaturesFromToken(resolved, audit, copycatCount, history);
+  const features = buildShieldFeaturesFromToken(
+    resolved,
+    audit,
+    copycatCount,
+    history,
+    launchCtx.bondingCurveFillSeconds
+  );
   const shield = scoreWithShield(features, {
     maxRugProb: SNIPE_MAX_RUG_PROB,
     emergencyDumpProb: 0.80,
     minWinner2xProb: SNIPE_MIN_WINNER_2X_PROB,
+    minWinner30mProb: SNIPE_MIN_WINNER_30M_PROB,
   });
   void recordShieldPrediction({
     mintAddress: resolved.mint,
@@ -168,6 +282,7 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     Math.min(maxProportionalTip, vel.dynamicJitoTipSol + (shield.pWinner2x >= 0.4 ? 0.0004 : 0)).toFixed(4)
   );
 
+  const finalScore = Math.min(100, Math.max(0, vel.score + launchGate.scoreDelta));
   const res = await vetAndEnqueueSignal({
     mint: resolved.mint,
     resolved,
@@ -177,8 +292,8 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     solAmount: snipeSizeSol,
     jitoTipSol: boostedTip,
     slippageBps: config.maxSlippageBps,
-    score: vel.score,
-    rationale: `SNIPE: ${vel.reason}`,
+    score: finalScore,
+    rationale: `SNIPE: ${vel.reason}${launchGate.scoreDelta > 0 ? ` [${launchGate.reason}]` : ""}`,
     allowFreshPool: true,
     maxRugProb: SNIPE_MAX_RUG_PROB,
     minWinner2xProb: SNIPE_MIN_WINNER_2X_PROB,
@@ -221,9 +336,25 @@ async function subscribeFastEvents(stopSignal: { stopped: boolean }): Promise<vo
   await sub.subscribe("trading_os:migrations", "events:swaps:velocity");
   sub.on("message", (_channel, message) => {
     try {
-      const parsed = JSON.parse(message) as { mint?: string; mint_address?: string; base_mint?: string };
+      const parsed = JSON.parse(message) as {
+        mint?: string;
+        mint_address?: string;
+        base_mint?: string;
+        bonding_curve_fill_seconds?: number | null;
+        creator_wallet?: string | null;
+      };
       const mint = parsed.mint || parsed.mint_address || parsed.base_mint;
       if (mint && !stopSignal.stopped) {
+        if (parsed.bonding_curve_fill_seconds !== undefined || parsed.creator_wallet !== undefined) {
+          if (launchHints.size > 2000) {
+            const firstKey = launchHints.keys().next().value;
+            if (firstKey) launchHints.delete(firstKey);
+          }
+          launchHints.set(mint, {
+            bondingCurveFillSeconds: parsed.bonding_curve_fill_seconds ?? null,
+            creatorWallet: parsed.creator_wallet ?? null,
+          });
+        }
         void processSnipeCandidate(mint);
       }
     } catch {

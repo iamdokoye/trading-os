@@ -53,7 +53,14 @@ FEATURE_NAMES: list[str] = [
     "has_unicode_spoof",
     "copycat_ticker_count",
     "symbol_hype_score",
+    "log_avg_tx_usd",
+    "buy_sell_ratio",
+    "log_curve_fill_sec",
+    "vel_x_avg_tx",
 ]
+
+CORE_TARGETS: list[str] = ["is_rug", "is_dump_5m", "is_winner_2x"]
+ALL_TARGETS: list[str] = ["is_rug", "is_dump_5m", "is_winner_2x", "is_winner_30pct_30m"]
 
 
 def _sigmoid(z: np.ndarray) -> np.ndarray:
@@ -109,11 +116,150 @@ def fit_l2_logistic(
         b -= lr * grad_b
 
     return {
+        "model_type": "logistic",
         "mean": [round(float(v), 6) for v in mean],
         "std": [round(float(v), 6) for v in std],
         "weights": [round(float(v), 6) for v in w],
         "bias": round(float(b), 6),
     }
+
+
+def _build_gbdt_tree(
+    X: np.ndarray,
+    grad: np.ndarray,
+    hess: np.ndarray,
+    indices: np.ndarray,
+    depth: int,
+    max_depth: int,
+    min_samples_leaf: int,
+    reg_lambda: float,
+    importances: np.ndarray,
+) -> dict[str, Any]:
+    g_sum = float(grad[indices].sum())
+    h_sum = float(hess[indices].sum())
+    leaf_val = -g_sum / (h_sum + reg_lambda)
+    if depth >= max_depth or len(indices) < 2 * min_samples_leaf:
+        return {"v": round(leaf_val, 6)}
+
+    parent_score = (g_sum * g_sum) / (h_sum + reg_lambda)
+    best_gain = 1e-6
+    best_feat = -1
+    best_thr = 0.0
+    best_left: np.ndarray | None = None
+    best_right: np.ndarray | None = None
+
+    X_sub = X[indices]
+    g_sub = grad[indices]
+    h_sub = hess[indices]
+    n_features = X.shape[1]
+
+    for f in range(n_features):
+        col = X_sub[:, f]
+        uniq = np.unique(col)
+        if len(uniq) <= 1:
+            continue
+        if len(uniq) > 16:
+            thresholds = np.unique(np.quantile(col, np.linspace(0.08, 0.92, 12)))
+        else:
+            thresholds = (uniq[:-1] + uniq[1:]) * 0.5
+        for thr in thresholds:
+            left_mask = col <= thr
+            n_left = int(left_mask.sum())
+            n_right = len(indices) - n_left
+            if n_left < min_samples_leaf or n_right < min_samples_leaf:
+                continue
+            g_l = float(g_sub[left_mask].sum())
+            h_l = float(h_sub[left_mask].sum())
+            g_r = g_sum - g_l
+            h_r = h_sum - h_l
+            gain = 0.5 * (
+                (g_l * g_l) / (h_l + reg_lambda)
+                + (g_r * g_r) / (h_r + reg_lambda)
+                - parent_score
+            )
+            if gain > best_gain:
+                best_gain = gain
+                best_feat = f
+                best_thr = float(thr)
+                best_left = indices[left_mask]
+                best_right = indices[~left_mask]
+
+    if best_feat < 0 or best_left is None or best_right is None:
+        return {"v": round(leaf_val, 6)}
+
+    importances[best_feat] += best_gain
+    return {
+        "f": best_feat,
+        "thr": round(best_thr, 6),
+        "l": _build_gbdt_tree(X, grad, hess, best_left, depth + 1, max_depth, min_samples_leaf, reg_lambda, importances),
+        "r": _build_gbdt_tree(X, grad, hess, best_right, depth + 1, max_depth, min_samples_leaf, reg_lambda, importances),
+    }
+
+
+def _eval_tree_matrix(tree: dict[str, Any], X: np.ndarray) -> np.ndarray:
+    if "v" in tree:
+        return np.full(X.shape[0], float(tree["v"]), dtype=float)
+    mask = X[:, int(tree["f"])] <= float(tree["thr"])
+    out = np.empty(X.shape[0], dtype=float)
+    if np.any(mask):
+        out[mask] = _eval_tree_matrix(tree["l"], X[mask])
+    if np.any(~mask):
+        out[~mask] = _eval_tree_matrix(tree["r"], X[~mask])
+    return out
+
+
+def fit_gbdt(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    n_trees: int = 35,
+    max_depth: int = 3,
+    learning_rate: float = 0.10,
+    min_samples_leaf: int = 15,
+    reg_lambda: float = 3.0,
+) -> dict[str, Any]:
+    """Fits a compact binary log-loss GBDT ensemble using pure NumPy (JSON-serializable for TS/Py)."""
+    n, d = X_train.shape
+    pos_rate = float(np.clip(y_train.mean(), 1e-4, 1.0 - 1e-4))
+    base_score = math.log(pos_rate / (1.0 - pos_rate))
+    raw_preds = np.full(n, base_score, dtype=float)
+    all_idx = np.arange(n)
+    importances = np.zeros(d, dtype=float)
+    trees: list[dict[str, Any]] = []
+
+    eff_min_leaf = max(5, min(min_samples_leaf, n // 8))
+    for _ in range(n_trees):
+        probs = _sigmoid(raw_preds)
+        grad = probs - y_train
+        hess = np.maximum(1e-4, probs * (1.0 - probs))
+        tree = _build_gbdt_tree(
+            X_train, grad, hess, all_idx, 0, max_depth, eff_min_leaf, reg_lambda, importances
+        )
+        if "v" in tree and abs(float(tree["v"])) < 1e-6:
+            break
+        trees.append(tree)
+        raw_preds += learning_rate * _eval_tree_matrix(tree, X_train)
+
+    total_imp = float(importances.sum())
+    norm_imp = [round(float(v / total_imp), 6) if total_imp > 0 else 0.0 for v in importances]
+    return {
+        "model_type": "gbdt",
+        "base_score": round(float(base_score), 6),
+        "learning_rate": round(float(learning_rate), 6),
+        "feature_importances": norm_imp,
+        "trees": trees,
+    }
+
+
+def predict_head(model: dict[str, Any], X: np.ndarray) -> np.ndarray:
+    """Evaluates either a linear logistic head (schema v2/v3) or a GBDT tree ensemble (schema v3)."""
+    if model.get("model_type") == "gbdt":
+        z = np.full(X.shape[0], float(model.get("base_score", 0.0)), dtype=float)
+        lr = float(model.get("learning_rate", 0.1))
+        for tree in model.get("trees", []):
+            z += lr * _eval_tree_matrix(tree, X)
+        return _sigmoid(z)
+    return predict_logistic(model, X)
 
 
 def predict_logistic(model: dict[str, Any], X: np.ndarray) -> np.ndarray:
@@ -188,8 +334,12 @@ def compute_weight_deltas(
     deltas: dict[str, list[dict[str, Any]]] = {}
     for target, new_head in new_heads.items():
         old_head = prev_heads.get(target) if isinstance(prev_heads, dict) else None
-        old_w = old_head.get("weights", []) if isinstance(old_head, dict) else []
-        new_w = new_head.get("weights", [])
+        old_w = (
+            old_head.get("weights", old_head.get("feature_importances", []))
+            if isinstance(old_head, dict)
+            else []
+        )
+        new_w = new_head.get("weights", new_head.get("feature_importances", []))
         rows = []
         for i, fname in enumerate(feature_names):
             w_old = float(old_w[i]) if i < len(old_w) else 0.0
@@ -414,6 +564,19 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
                     hit_2x = 1
                     break
 
+            fut_30m = future[future["bucket"] <= t_obs + pd.Timedelta(minutes=30)]
+            if fut_30m.empty:
+                fut_30m = fut_15m
+            hit_30pct_30m = 0
+            for _, frow in fut_30m.iterrows():
+                fp = float(frow["price_usd"])
+                fliq = float(frow["liquidity_usd"])
+                if fliq < 8000.0 or fp <= cur_p * 0.85:
+                    break
+                if fp >= cur_p * 1.30:
+                    hit_30pct_30m = 1
+                    break
+
             pred_feats = static_pred_by_mint.get(mint, {})
             gk_info = gk_by_mint.get(mint, {})
             gk_fail = gk_info.get("failure_flags", set())
@@ -433,6 +596,18 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
             )
             merged_meta = merge_prediction_metadata(meta_feats, pred_feats)
 
+            tx_vel = min(500.0, buys + sells)
+            avg_tx_usd = (vol5m / max(1.0, buys + sells)) if (buys + sells) > 0 else 0.0
+            log_avg_tx = math.log1p(max(0.0, avg_tx_usd))
+            buy_sell_ratio = min(20.0, buys / max(1.0, sells))
+            raw_fill_sec = raw_meta.get("bonding_curve_fill_seconds") if isinstance(raw_meta, dict) else None
+            try:
+                fill_sec_val = float(raw_fill_sec) if raw_fill_sec is not None else 0.0
+            except (TypeError, ValueError):
+                fill_sec_val = 0.0
+            log_curve_fill = math.log1p(max(0.0, fill_sec_val)) if fill_sec_val > 0 else 0.0
+            vel_x_avg_tx = math.log1p(tx_vel) * log_avg_tx
+
             seen_sample_keys.add(sample_key)
             samples.append({
                 "mint_address": mint,
@@ -447,15 +622,20 @@ async def build_training_dataset(db_url: str = DB_URL) -> pd.DataFrame:
                 "vol_1h_to_liq_ratio": min(50.0, vol1h / cur_liq),
                 "vol_5m_to_liq_ratio": min(20.0, vol5m / cur_liq),
                 "buys_sells_imbalance": (buys - sells) / (buys + sells + 1.0),
-                "tx_velocity_5m": min(500.0, buys + sells),
+                "tx_velocity_5m": tx_vel,
                 "top_10_holder_pct": top10_val,
                 "mint_revoked": mint_rev,
                 "freeze_revoked": freeze_rev,
                 "lp_burned_or_locked": lp_ok,
                 **merged_meta,
+                "log_avg_tx_usd": log_avg_tx,
+                "buy_sell_ratio": buy_sell_ratio,
+                "log_curve_fill_sec": log_curve_fill,
+                "vel_x_avg_tx": vel_x_avg_tx,
                 "is_rug": is_rug,
                 "is_dump_5m": is_dump_5m,
                 "is_winner_2x": hit_2x,
+                "is_winner_30pct_30m": hit_30pct_30m,
             })
 
     return pd.DataFrame(samples)
@@ -484,28 +664,42 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
     X_train = train_df[FEATURE_NAMES].to_numpy(dtype=float)
     X_oos = oos_df[FEATURE_NAMES].to_numpy(dtype=float)
 
-    targets = ["is_rug", "is_dump_5m", "is_winner_2x"]
     trained_heads: dict[str, Any] = {}
     metrics: dict[str, Any] = {}
 
-    for target in targets:
+    for target in ALL_TARGETS:
         y_train = train_df[target].to_numpy(dtype=float)
         y_oos = oos_df[target].to_numpy(dtype=float)
-        head = fit_l2_logistic(X_train, y_train)
-        oos_probs = predict_logistic(head, X_oos)
-        auc = compute_roc_auc(y_oos, oos_probs)
-        brier = float(np.mean((oos_probs - y_oos) ** 2))
-        trained_heads[target] = head
+        lin_head = fit_l2_logistic(X_train, y_train)
+        lin_probs = predict_head(lin_head, X_oos)
+        lin_auc = compute_roc_auc(y_oos, lin_probs)
+        lin_brier = float(np.mean((lin_probs - y_oos) ** 2))
+
+        gbdt_head = fit_gbdt(X_train, y_train)
+        gbdt_probs = predict_head(gbdt_head, X_oos)
+        gbdt_auc = compute_roc_auc(y_oos, gbdt_probs)
+        gbdt_brier = float(np.mean((gbdt_probs - y_oos) ** 2))
+
+        # Prefer GBDT when it beats linear OOS AUC (or matches within 0.005 with better Brier calibration)
+        use_gbdt = (gbdt_auc > lin_auc + 0.005) or (gbdt_auc >= lin_auc - 0.005 and gbdt_brier < lin_brier)
+        best_head = gbdt_head if use_gbdt else lin_head
+        best_auc = gbdt_auc if use_gbdt else lin_auc
+        best_brier = gbdt_brier if use_gbdt else lin_brier
+
+        trained_heads[target] = best_head
         metrics[target] = {
+            "model_type": best_head.get("model_type", "logistic"),
             "train_pos_rate": round(float(y_train.mean()), 4),
             "oos_pos_rate": round(float(y_oos.mean()), 4),
-            "oos_auc": round(auc, 4),
-            "oos_brier": round(brier, 4),
+            "oos_auc": round(best_auc, 4),
+            "oos_brier": round(best_brier, 4),
+            "linear_oos_auc": round(lin_auc, 4),
+            "gbdt_oos_auc": round(gbdt_auc, 4),
         }
 
     version = f"shield-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
     artifact = {
-        "schema_version": 2,
+        "schema_version": 3,
         "model_version": version,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "feature_names": FEATURE_NAMES,
@@ -519,9 +713,10 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
     challenger_path = MODELS_DIR / f"{version}.json"
     challenger_path.write_text(json.dumps(artifact, indent=2))
 
-    # Strict Champion/Challenger Gate: evaluate BOTH Challenger and Incumbent on the SAME OOS slice!
-    avg_auc = float(np.mean([metrics[t]["oos_auc"] for t in targets]))
-    avg_brier = float(np.mean([metrics[t]["oos_brier"] for t in targets]))
+    # Strict Champion/Challenger Gate: evaluate BOTH Challenger and Incumbent on the SAME OOS slice
+    # across the 3 core heads (using each model's own feature_names so v2 -> v3 compares apples-to-apples!).
+    avg_auc = float(np.mean([metrics[t]["oos_auc"] for t in CORE_TARGETS]))
+    avg_brier = float(np.mean([metrics[t]["oos_brier"] for t in CORE_TARGETS]))
     promoted = False
     champion_status = "challenger"
     incumbent_avg_auc = 0.0
@@ -535,21 +730,23 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
         try:
             prev = json.loads(CHAMPION_PATH.read_text())
             prev_version = prev.get("model_version")
-            if prev.get("schema_version") == 2 and prev.get("feature_names") == FEATURE_NAMES:
+            prev_feats = prev.get("feature_names", [])
+            if prev.get("schema_version") in (2, 3) and prev_feats and all(f in oos_df.columns for f in prev_feats):
                 prev_heads = prev.get("heads", {})
+                X_oos_inc = oos_df[prev_feats].to_numpy(dtype=float)
                 aucs = []
                 briers = []
                 inc_m: dict[str, Any] = {}
-                for t in targets:
+                for t in CORE_TARGETS:
                     if t in prev_heads:
                         y_oos = oos_df[t].to_numpy(dtype=float)
-                        p_inc = predict_logistic(prev_heads[t], X_oos)
+                        p_inc = predict_head(prev_heads[t], X_oos_inc)
                         t_auc = compute_roc_auc(y_oos, p_inc)
                         t_brier = float(np.mean((p_inc - y_oos) ** 2))
                         aucs.append(t_auc)
                         briers.append(t_brier)
                         inc_m[t] = {"oos_auc": round(t_auc, 4), "oos_brier": round(t_brier, 4)}
-                if len(aucs) == len(targets):
+                if len(aucs) == len(CORE_TARGETS):
                     incumbent_avg_auc = float(np.mean(aucs))
                     incumbent_avg_brier = float(np.mean(briers))
                     incumbent_metrics_same_oos = inc_m
@@ -564,7 +761,7 @@ async def train_and_evaluate(db_url: str = DB_URL, promote: bool = True) -> dict
         "avg_oos_brier_delta": round(avg_brier - incumbent_avg_brier, 4) if incumbent_compatible else None,
         "per_head_auc_delta": {
             t: round(metrics[t]["oos_auc"] - incumbent_metrics_same_oos[t]["oos_auc"], 4)
-            for t in targets
+            for t in CORE_TARGETS
         } if incumbent_metrics_same_oos else None,
         "top_weight_changes": weight_deltas,
     }

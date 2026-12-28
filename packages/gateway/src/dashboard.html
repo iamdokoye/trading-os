@@ -28,33 +28,37 @@
     }
   }
   * { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: hidden; }
   body {
-    margin: 0 auto; max-width: 1120px; padding: 14px 16px 40px;
+    margin: 0 auto; max-width: 1120px; padding: 12px 14px calc(40px + env(safe-area-inset-bottom, 0px));
     background: var(--bg); color: var(--fg);
     font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    -webkit-tap-highlight-color: transparent;
   }
   .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
   h1 { font-size: 19px; margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--hint); margin: 22px 0 8px; }
   .sub { color: var(--hint); font-size: 12px; }
-  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
   select, input[type="password"], input[type="date"] {
     padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px;
-    background: var(--card); color: var(--fg); font: inherit;
+    background: var(--card); color: var(--fg); font: inherit; max-width: 100%; min-height: 36px;
   }
   .exportBar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
-  .nav { display: flex; gap: 6px; margin: 14px 0 8px; flex-wrap: wrap; }
+  .nav { display: flex; gap: 6px; margin: 14px 0 8px; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
   .nav button, .tabs button {
     padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px;
     background: var(--card); color: var(--fg); font: inherit; font-weight: 600; cursor: pointer;
+    white-space: nowrap; flex-shrink: 0; min-height: 38px; touch-action: manipulation;
   }
   .nav button.on, .tabs button.on { background: var(--accent); color: var(--accentFg); border-color: transparent; }
   .tabs { display: flex; gap: 6px; margin: 10px 0; }
   .tabs button { flex: 1; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; }
   .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
   .card, .stat, .pos {
     background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px;
+    min-width: 0; max-width: 100%;
   }
   .pos { margin-bottom: 8px; }
   .stat b { display: block; font-size: 17px; margin-bottom: 2px; }
@@ -77,20 +81,30 @@
   .btn {
     padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
     background: rgba(127,127,127,.14); color: var(--fg); font: 12px/1.2 inherit; font-weight: 600; cursor: pointer;
+    min-height: 34px; touch-action: manipulation;
   }
   .btn.primary { background: var(--accent); color: var(--accentFg); border-color: transparent; }
   .btn.danger { background: rgba(244,63,94,.16); color: var(--down); border-color: transparent; }
-  .tableWrap { overflow-x: auto; background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+  .tableWrap { overflow-x: auto; -webkit-overflow-scrolling: touch; background: var(--card); border: 1px solid var(--border); border-radius: 12px; max-width: 100%; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
   th { color: var(--hint); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
   tr:last-child td { border-bottom: 0; }
-  td.wrap { white-space: normal; min-width: 180px; }
+  td.wrap { white-space: normal; min-width: 160px; }
   .toast { font-size: 12px; color: var(--up); margin-top: 6px; min-height: 16px; }
   .err { color: var(--down); }
   .empty { color: var(--hint); padding: 14px 0; text-align: center; }
   .authBox { max-width: 420px; margin: 40px auto; }
-  .hidden { display: none; }
+  .hidden { display: none !important; }
+  @media (max-width: 640px) {
+    .topbar { flex-direction: column; align-items: stretch; }
+    .controls { width: 100%; }
+    .controls select { flex: 1; min-width: 0; }
+    .exportBar > select, .exportBar > button { flex: 1 1 calc(50% - 4px); }
+    .grid2 { grid-template-columns: 1fr; }
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .row { flex-wrap: wrap; }
+  }
   @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
   .liveDot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--up); margin-right: 5px; animation: pulseDot 1.4s ease-in-out infinite; }
 </style>
@@ -148,7 +162,7 @@
           <option value="all">All time</option>
           <option value="custom">Custom dates…</option>
         </select>
-        <span id="expCustomDates" class="hidden" style="display:inline-flex;gap:6px;align-items:center">
+        <span id="expCustomDates" class="hidden">
           <input id="expFrom" type="date" aria-label="From date">
           <span class="sub">to</span>
           <input id="expTo" type="date" aria-label="To date">
@@ -242,7 +256,7 @@
 
 <script>
 const tg = window.Telegram && Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
+try { if (tg) { tg.ready(); tg.expand(); } } catch {}
 
 const $ = (id) => document.getElementById(id);
 const sign = (n) => (n >= 0 ? "+" : "") + Number(n).toFixed(1) + "%";
@@ -265,7 +279,9 @@ const tsShort = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: "2-d
 function el(tag, props = {}, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
-    if (k === "class") e.className = v; else e[k] = v;
+    if (k === "class") e.className = v;
+    else if (k === "dataset" && v && typeof v === "object") Object.assign(e.dataset, v);
+    else e[k] = v;
   }
   for (const k of kids) if (k !== null && k !== undefined && k !== false) e.append(k);
   return e;
@@ -292,7 +308,14 @@ let selectedCohort = null;
 let streamPaused = false;
 let streamAbort = null;
 let reconnectTimer = null;
+let pollTimer = null;
+let streamWatchdog = null;
 let lastFrameAt = 0;
+let activePointerUntil = 0;
+let transportMode = "connecting"; // "sse" | "poll" | "connecting" | "paused" | "locked"
+
+// Protect button clicks/taps in Telegram WebView from being swallowed by DOM re-renders
+document.addEventListener("pointerdown", () => { activePointerUntil = Date.now() + 350; }, { passive: true });
 
 function setLiveStatus(state, label) {
   const b = $("liveBadge");
@@ -340,6 +363,9 @@ $("pauseBtn").addEventListener("click", () => {
   if (streamPaused) {
     if (streamAbort) streamAbort.abort();
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (streamWatchdog) { clearTimeout(streamWatchdog); streamWatchdog = null; }
+    stopPolling();
+    transportMode = "paused";
     setLiveStatus("paused", "PAUSED");
   } else {
     restartStream();
@@ -355,9 +381,8 @@ $("exportToggleBtn").addEventListener("click", () => {
 $("expWindow").addEventListener("change", () => {
   const isCustom = $("expWindow").value === "custom";
   $("expCustomDates").classList.toggle("hidden", !isCustom);
-  $("expCustomDates").style.display = isCustom ? "inline-flex" : "none";
+  $("expCustomDates").style.cssText = isCustom ? "display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap" : "";
 });
-$("expCustomDates").style.display = "none";
 $("expDownloadBtn").addEventListener("click", async () => {
   const authHeader = getAuthHeader();
   if (!authHeader) return;
@@ -415,20 +440,23 @@ $("expDownloadBtn").addEventListener("click", async () => {
   }
 });
 $("mainNav").addEventListener("click", (e) => {
-  const v = e.target.dataset && e.target.dataset.view;
+  const btn = e.target.closest ? e.target.closest("button[data-view]") : e.target;
+  const v = btn && btn.dataset && btn.dataset.view;
   if (!v) return;
   currentView = v;
   for (const b of $("mainNav").children) b.classList.toggle("on", b.dataset.view === v);
   for (const sec of ["overview", "positions", "predictions", "logs"]) {
     $("view-" + sec).classList.toggle("hidden", sec !== v);
   }
+  if (lastData) renderActiveView(lastData);
 });
 $("armTabs").addEventListener("click", (e) => {
-  const arm = e.target.dataset && e.target.dataset.arm;
+  const btn = e.target.closest ? e.target.closest("button[data-arm]") : e.target;
+  const arm = btn && btn.dataset && btn.dataset.arm;
   if (!arm) return;
   currentArm = arm;
   for (const b of $("armTabs").children) b.classList.toggle("on", b.dataset.arm === arm);
-  if (lastData) render(lastData);
+  if (lastData) renderPositions(lastData);
 });
 
 async function postAction(payload) {
@@ -764,39 +792,61 @@ function renderLogs(d) {
   );
 }
 
+function renderActiveView(d) {
+  try {
+    if (currentView === "overview") renderOverview(d);
+    else if (currentView === "positions") renderPositions(d);
+    else if (currentView === "predictions") renderPredictions(d);
+    else if (currentView === "logs") renderLogs(d);
+  } catch (err) {
+    console.error("[dashboard] render error:", err);
+    $("toast").className = "toast err";
+    $("toast").textContent = "Render error: " + (err && err.message ? err.message : String(err));
+  }
+}
+
+let deferredRenderTimer = null;
 function render(d) {
   lastData = d;
   lastFrameAt = Date.now();
   $("authGate").classList.add("hidden");
   $("app").classList.remove("hidden");
-  $("modeBadge").textContent = d.mode.toUpperCase();
+  $("modeBadge").textContent = (d.mode || "paper").toUpperCase();
   $("modeBadge").className = "pill " + (d.mode === "live" ? "fail" : "online");
   $("authBadge").textContent = d.authMode === "tma" ? "TELEGRAM" : "BROWSER READ-ONLY";
   $("lockBtn").classList.toggle("hidden", d.authMode !== "browser");
   tickLiveClocks();
 
   const sel = $("cohort");
-  if (sel.dataset.sig !== d.cohorts.join("|")) {
-    sel.replaceChildren(...d.cohorts.map((c) => el("option", { value: c, textContent: "Cohort: " + c })));
-    sel.dataset.sig = d.cohorts.join("|");
+  const cohorts = d.cohorts || [];
+  if (sel.dataset.sig !== cohorts.join("|")) {
+    sel.replaceChildren(...cohorts.map((c) => el("option", { value: c, textContent: "Cohort: " + c })));
+    sel.dataset.sig = cohorts.join("|");
   }
-  sel.value = d.cohort;
-  const legacy = d.cohort.startsWith("v0");
+  if (d.cohort) sel.value = d.cohort;
+  const legacy = (d.cohort || "").startsWith("v0");
   $("cohortNote").className = "meta" + (legacy ? " err" : "");
   $("cohortNote").textContent = legacy
     ? "Pre-fix cohort: overnight sleep over-holds & Dex pricing. Do not use for strategy validation."
     : "";
 
-  renderOverview(d);
-  renderPositions(d);
-  renderPredictions(d);
-  renderLogs(d);
+  // Defer DOM replacement briefly while user is actively tapping/clicking so buttons don't vanish mid-tap
+  if (Date.now() < activePointerUntil) {
+    if (!deferredRenderTimer) {
+      deferredRenderTimer = setTimeout(() => {
+        deferredRenderTimer = null;
+        if (lastData) renderActiveView(lastData);
+      }, 380);
+    }
+    return;
+  }
+  renderActiveView(d);
 }
 
 function tickLiveClocks() {
   if (lastData) {
     const lagSec = Math.max(0, Math.round((Date.now() - lastFrameAt) / 1000));
-    const statusWord = streamPaused ? "Paused" : "Live stream";
+    const statusWord = streamPaused ? "Paused" : transportMode === "poll" ? "Live polling" : "Live stream";
     $("updated").textContent =
       "Clock " + new Date().toLocaleTimeString() + " · " + statusWord + " (frame " + lagSec + "s ago)";
   }
@@ -810,23 +860,45 @@ function tickLiveClocks() {
   }
 }
 
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function startPollingFallback() {
+  if (streamPaused || pollTimer) return;
+  transportMode = "poll";
+  setLiveStatus("live", "LIVE (POLL)");
+  void load();
+  pollTimer = setInterval(() => {
+    if (!streamPaused) void load();
+  }, 4500);
+}
+
 async function load() {
   const authHeader = getAuthHeader();
   if (!authHeader) {
     $("app").classList.add("hidden");
     $("authGate").classList.remove("hidden");
     $("updated").textContent = "Authentication required";
+    transportMode = "locked";
     setLiveStatus("offline", "LOCKED");
     return false;
   }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
     const q = selectedCohort ? "?cohort=" + encodeURIComponent(selectedCohort) : "";
-    const r = await fetch("/api/dashboard" + q, { headers: { Authorization: authHeader } });
+    const r = await fetch("/api/dashboard" + q, {
+      headers: { Authorization: authHeader },
+      signal: ctrl.signal,
+    });
     if (r.status === 401) {
+      stopPolling();
       sessionStorage.removeItem("dash_token");
       $("app").classList.add("hidden");
       $("authGate").classList.remove("hidden");
       $("authError").textContent = "Invalid or missing token. Open via /dash in Telegram or check DASHBOARD_TOKEN.";
+      transportMode = "locked";
       setLiveStatus("offline", "LOCKED");
       return false;
     }
@@ -834,14 +906,17 @@ async function load() {
     render(await r.json());
     return true;
   } catch (e) {
-    $("updated").replaceChildren(el("span", { class: "err", textContent: e.message }));
+    const msg = e && e.name === "AbortError" ? "Request timed out (server busy)" : (e && e.message) || "Network error";
+    $("updated").replaceChildren(el("span", { class: "err", textContent: msg }));
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-function scheduleReconnect(delayMs = 2000) {
+function scheduleReconnect(delayMs = 5000) {
   if (streamPaused || reconnectTimer) return;
-  setLiveStatus("offline", "RECONNECTING");
+  startPollingFallback();
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     void connectStream();
@@ -850,8 +925,13 @@ function scheduleReconnect(delayMs = 2000) {
 
 function restartStream() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (streamWatchdog) { clearTimeout(streamWatchdog); streamWatchdog = null; }
+  stopPolling();
   if (streamAbort) { streamAbort.abort(); streamAbort = null; }
-  if (!streamPaused) void connectStream();
+  if (!streamPaused) {
+    void load();
+    void connectStream();
+  }
 }
 
 async function connectStream() {
@@ -861,13 +941,25 @@ async function connectStream() {
     $("app").classList.add("hidden");
     $("authGate").classList.remove("hidden");
     $("updated").textContent = "Authentication required";
+    transportMode = "locked";
     setLiveStatus("offline", "LOCKED");
     return;
   }
 
   if (streamAbort) streamAbort.abort();
+  if (streamWatchdog) { clearTimeout(streamWatchdog); streamWatchdog = null; }
   streamAbort = new AbortController();
-  setLiveStatus("stale", "CONNECTING");
+  const gotSnapshotBefore = lastFrameAt;
+  if (!pollTimer) setLiveStatus("stale", "CONNECTING");
+
+  // If proxy/Cloudflare buffers SSE or stalls, automatically switch to polling after 5s
+  streamWatchdog = setTimeout(() => {
+    if (lastFrameAt === gotSnapshotBefore && !streamPaused) {
+      if (streamAbort) streamAbort.abort();
+      startPollingFallback();
+      scheduleReconnect(20000);
+    }
+  }, 5000);
 
   try {
     const q = selectedCohort ? "?cohort=" + encodeURIComponent(selectedCohort) : "";
@@ -876,10 +968,13 @@ async function connectStream() {
       signal: streamAbort.signal,
     });
     if (r.status === 401) {
+      clearTimeout(streamWatchdog);
+      stopPolling();
       sessionStorage.removeItem("dash_token");
       $("app").classList.add("hidden");
       $("authGate").classList.remove("hidden");
       $("authError").textContent = "Invalid or missing token. Open via /dash in Telegram or check DASHBOARD_TOKEN.";
+      transportMode = "locked";
       setLiveStatus("offline", "LOCKED");
       return;
     }
@@ -887,7 +982,6 @@ async function connectStream() {
       throw new Error("Stream HTTP " + r.status);
     }
 
-    setLiveStatus("live", "LIVE");
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -908,21 +1002,32 @@ async function connectStream() {
           else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
         }
         if (evt === "snapshot" && dataLines.length > 0) {
+          if (streamWatchdog) { clearTimeout(streamWatchdog); streamWatchdog = null; }
+          stopPolling();
+          transportMode = "sse";
+          setLiveStatus("live", "LIVE");
           try {
             render(JSON.parse(dataLines.join("\n")));
-          } catch {}
+          } catch (err) {
+            console.error("[dashboard] snapshot parse/render error:", err);
+            $("toast").className = "toast err";
+            $("toast").textContent = "Update error: " + (err && err.message ? err.message : String(err));
+          }
         }
       }
     }
-    if (!streamPaused) scheduleReconnect(1500);
+    if (!streamPaused) scheduleReconnect(5000);
   } catch (e) {
+    if (streamWatchdog) { clearTimeout(streamWatchdog); streamWatchdog = null; }
     if (e && e.name === "AbortError") return;
-    await load();
-    scheduleReconnect(2500);
+    console.warn("[dashboard] SSE unavailable, falling back to polling:", e && e.message);
+    scheduleReconnect(15000);
   }
 }
 
 setInterval(tickLiveClocks, 1000);
+// Immediately hydrate via HTTP GET in parallel with SSE so UI never waits on proxy stream buffering
+void load();
 void connectStream();
 </script>
 </body>

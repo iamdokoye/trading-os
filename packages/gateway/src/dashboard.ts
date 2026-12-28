@@ -240,13 +240,150 @@ function formatHeartbeat(iso: string | null) {
   return { status, lastSeenAt: iso, ageSec };
 }
 
-async function safeQuery<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+async function safeQuery<T = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = [],
+  label = "query"
+): Promise<T[]> {
   try {
     const res = await dbPool.query(sql, params);
     return res.rows as T[];
-  } catch {
+  } catch (err) {
+    console.warn(`[dashboard] ${label} failed:`, (err as Error).message);
     return [];
   }
+}
+
+let cachedPage: { mtimeMs: number; html: string } | null = null;
+function readDashboardHtml(): string {
+  try {
+    const st = fs.statSync(PAGE_PATH);
+    if (cachedPage && cachedPage.mtimeMs === st.mtimeMs) return cachedPage.html;
+    const html = fs.readFileSync(PAGE_PATH, "utf8");
+    cachedPage = { mtimeMs: st.mtimeMs, html };
+    return html;
+  } catch {
+    return fs.readFileSync(PAGE_PATH, "utf8");
+  }
+}
+
+const snapshotCache = new Map<string, { at: number; data: unknown }>();
+const snapshotInFlight = new Map<string, Promise<unknown>>();
+const SNAPSHOT_CACHE_TTL_MS = 3_000;
+
+async function getCachedSnapshot(
+  requestedCohort: string | null,
+  chatId: string | null = null,
+  authMode: "tma" | "browser" = "tma",
+  forceFresh = false
+) {
+  const key = `${requestedCohort ?? ""}|${chatId ?? ""}|${authMode}`;
+  const cached = snapshotCache.get(key);
+  if (!forceFresh && cached && Date.now() - cached.at < SNAPSHOT_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const existing = snapshotInFlight.get(key);
+  if (existing) return existing;
+
+  const p = buildSnapshot(requestedCohort, chatId, authMode)
+    .then((data) => {
+      snapshotCache.set(key, { at: Date.now(), data });
+      return data;
+    })
+    .finally(() => {
+      snapshotInFlight.delete(key);
+    });
+  snapshotInFlight.set(key, p);
+  return p;
+}
+
+// Cache heavy observability aggregates (7d/24h counts, gap counts, swap counts) for 15s
+// so live position updates stay fast without hammering Postgres.
+interface SlowTelemetry {
+  gapCounts24h: Array<{ severity: string; cnt: number }>;
+  onchain24h: Array<{ swaps_24h: number; candles_24h: number }>;
+  shieldModels: Array<{
+    model_version: string;
+    trained_at: string;
+    status: string;
+    train_samples: number;
+    oos_samples: number;
+    metrics: Record<string, { oos_auc?: number; oos_brier?: number }>;
+    deltas: { avg_oos_auc_delta?: number; avg_oos_brier_delta?: number } | null;
+    cadence_hours: number | null;
+  }>;
+  shieldPredCounts: Array<{ total: number; pre_entry: number; mid_trade: number; last_24h: number }>;
+  gkSummary24h: Array<{ source: string; total: number; passed: number; rejected: number }>;
+  gkFlagRows: Array<{ flag: string; cnt: number; failed_cnt: number }>;
+}
+
+let slowTelemetryCache: { at: number; data: SlowTelemetry } | null = null;
+const SLOW_TELEMETRY_TTL_MS = 15_000;
+
+async function getSlowTelemetry(): Promise<SlowTelemetry> {
+  if (slowTelemetryCache && Date.now() - slowTelemetryCache.at < SLOW_TELEMETRY_TTL_MS) {
+    return slowTelemetryCache.data;
+  }
+  const [gapCounts24h, onchain24h, shieldModels, shieldPredCounts, gkSummary24h, gkFlagRows] =
+    await Promise.all([
+      safeQuery<{ severity: string; cnt: number }>(
+        `SELECT severity, count(*)::int AS cnt FROM collector_gaps
+         WHERE gap_start >= NOW() - INTERVAL '24 hours' GROUP BY severity`,
+        [],
+        "gapCounts24h"
+      ),
+      safeQuery<{ swaps_24h: number; candles_24h: number }>(
+        `SELECT
+           (SELECT count(*)::int FROM swap_events WHERE received_at >= NOW() - INTERVAL '24 hours') AS swaps_24h,
+           (SELECT count(*)::int FROM onchain_candles_1m WHERE recorded_at >= NOW() - INTERVAL '24 hours') AS candles_24h`,
+        [],
+        "onchain24h"
+      ),
+      safeQuery<SlowTelemetry["shieldModels"][number]>(
+        `SELECT model_version, trained_at, status, train_samples, oos_samples, metrics, deltas, cadence_hours::float
+         FROM shield_models ORDER BY trained_at DESC LIMIT 10`,
+        [],
+        "shieldModels"
+      ),
+      safeQuery<SlowTelemetry["shieldPredCounts"][number]>(
+        `SELECT
+           count(*)::int AS total,
+           count(*) FILTER (WHERE context = 'pre_entry')::int AS pre_entry,
+           count(*) FILTER (WHERE context = 'mid_trade')::int AS mid_trade,
+           count(*) FILTER (WHERE scored_at >= NOW() - INTERVAL '24 hours')::int AS last_24h
+         FROM shield_predictions`,
+        [],
+        "shieldPredCounts"
+      ),
+      safeQuery<SlowTelemetry["gkSummary24h"][number]>(
+        `SELECT source, count(*)::int AS total,
+                count(*) FILTER (WHERE passed)::int AS passed,
+                count(*) FILTER (WHERE NOT passed)::int AS rejected
+         FROM gatekeeper_audits
+         WHERE audited_at >= NOW() - INTERVAL '24 hours'
+         GROUP BY source`,
+        [],
+        "gkSummary24h"
+      ),
+      safeQuery<SlowTelemetry["gkFlagRows"][number]>(
+        `SELECT f AS flag, count(*)::int AS cnt, count(*) FILTER (WHERE NOT passed)::int AS failed_cnt
+         FROM gatekeeper_audits, unnest(failure_flags || warning_flags) AS f
+         WHERE audited_at >= NOW() - INTERVAL '7 days'
+         GROUP BY f ORDER BY cnt DESC LIMIT 12`,
+        [],
+        "gkFlagRows"
+      ),
+    ]);
+  const data: SlowTelemetry = {
+    gapCounts24h,
+    onchain24h,
+    shieldModels,
+    shieldPredCounts,
+    gkSummary24h,
+    gkFlagRows,
+  };
+  slowTelemetryCache = { at: Date.now(), data };
+  return data;
 }
 
 async function buildSnapshot(
@@ -278,15 +415,10 @@ async function buildSnapshot(
     hbVet,
     hbExec,
     hbSnipe,
-    gapCounts24h,
-    onchain24h,
+    slow,
     fillStatsRows,
     riskStateRows,
-    shieldModels,
-    shieldPredCounts,
     recentShieldPreds,
-    gkSummary24h,
-    gkFlagRows,
     recentGkAudits,
     recentPosEvents,
     recentPaperFills,
@@ -313,7 +445,8 @@ async function buildSnapshot(
               remaining_pct::float, entry_price_usd::float, last_price_usd::float,
               opened_at, closed_at, exit_reason
        FROM positions WHERE cohort = $1`,
-      [cohort]
+      [cohort],
+      "cohortPositions"
     ),
     safeQuery<{
       is_control: boolean;
@@ -337,7 +470,8 @@ async function buildSnapshot(
         COALESCE(SUM(realized_sol - entry_sol) FILTER (WHERE status = 'closed' AND closed_at >= NOW() - INTERVAL '24 hours'), 0)::float AS daily_realized_pnl_sol
       FROM positions WHERE cohort = $1 GROUP BY 1
       `,
-      [cohort]
+      [cohort],
+      "stats"
     ),
     safeQuery<{
       id: number;
@@ -354,7 +488,8 @@ async function buildSnapshot(
       `SELECT id, symbol, strategy, mode, opened_at, closed_at, entry_sol::float AS entry_sol,
               realized_sol::float AS realized_sol, net_pnl_pct::float AS net_pnl_pct, exit_reason
        FROM positions WHERE status <> 'open' AND cohort = $1 ORDER BY closed_at DESC NULLS LAST LIMIT 40`,
-      [cohort]
+      [cohort],
+      "recentClosed"
     ),
     effectiveChatId ? getOpenLimitOrders(effectiveChatId).catch(() => []) : Promise.resolve([]),
     effectiveChatId ? getWatchlist(effectiveChatId).catch(() => []) : Promise.resolve([]),
@@ -371,15 +506,7 @@ async function buildSnapshot(
     redis.get("hb:bot2:vet").catch(() => null),
     redis.get("hb:bot3:exec").catch(() => null),
     redis.get("hb:bot4:snipe").catch(() => null),
-    safeQuery<{ severity: string; cnt: number }>(
-      `SELECT severity, count(*)::int AS cnt FROM collector_gaps
-       WHERE gap_start >= NOW() - INTERVAL '24 hours' GROUP BY severity`
-    ),
-    safeQuery<{ swaps_24h: number; candles_24h: number }>(
-      `SELECT
-         (SELECT count(*)::int FROM swap_events WHERE received_at >= NOW() - INTERVAL '24 hours') AS swaps_24h,
-         (SELECT count(*)::int FROM onchain_candles_1m WHERE recorded_at >= NOW() - INTERVAL '24 hours') AS candles_24h`
-    ),
+    getSlowTelemetry(),
     safeQuery<{
       strategy: string;
       fills: number;
@@ -398,7 +525,8 @@ async function buildSnapshot(
        LEFT JOIN positions p ON p.id = pf.position_id
        WHERE p.cohort = $1 OR (pf.position_id IS NULL AND $1 = $2)
        GROUP BY pf.strategy`,
-      [cohort, config.cohort]
+      [cohort, config.cohort],
+      "fillStats"
     ),
     safeQuery<{
       working_capital_sol: number;
@@ -412,28 +540,8 @@ async function buildSnapshot(
       `SELECT working_capital_sol::float, peak_equity_sol::float, day_start_equity_sol::float,
               halted_until, kill_switch_active, kill_switch_reason, total_swept_sol::float
        FROM risk_state WHERE mode = $1`,
-      [config.executionMode]
-    ),
-    safeQuery<{
-      model_version: string;
-      trained_at: string;
-      status: string;
-      train_samples: number;
-      oos_samples: number;
-      metrics: Record<string, { oos_auc?: number; oos_brier?: number }>;
-      deltas: { avg_oos_auc_delta?: number; avg_oos_brier_delta?: number } | null;
-      cadence_hours: number | null;
-    }>(
-      `SELECT model_version, trained_at, status, train_samples, oos_samples, metrics, deltas, cadence_hours::float
-       FROM shield_models ORDER BY trained_at DESC LIMIT 10`
-    ),
-    safeQuery<{ total: number; pre_entry: number; mid_trade: number; last_24h: number }>(
-      `SELECT
-         count(*)::int AS total,
-         count(*) FILTER (WHERE context = 'pre_entry')::int AS pre_entry,
-         count(*) FILTER (WHERE context = 'mid_trade')::int AS mid_trade,
-         count(*) FILTER (WHERE scored_at >= NOW() - INTERVAL '24 hours')::int AS last_24h
-       FROM shield_predictions`
+      [config.executionMode],
+      "riskState"
     ),
     safeQuery<{
       mint_address: string;
@@ -449,21 +557,9 @@ async function buildSnapshot(
               sp.p_rug::float, sp.p_dump_5m::float, sp.p_winner_2x::float
        FROM shield_predictions sp
        LEFT JOIN tracked_tokens tt ON tt.mint_address = sp.mint_address
-       ORDER BY sp.scored_at DESC LIMIT 30`
-    ),
-    safeQuery<{ source: string; total: number; passed: number; rejected: number }>(
-      `SELECT source, count(*)::int AS total,
-              count(*) FILTER (WHERE passed)::int AS passed,
-              count(*) FILTER (WHERE NOT passed)::int AS rejected
-       FROM gatekeeper_audits
-       WHERE audited_at >= NOW() - INTERVAL '24 hours'
-       GROUP BY source`
-    ),
-    safeQuery<{ flag: string; cnt: number; failed_cnt: number }>(
-      `SELECT f AS flag, count(*)::int AS cnt, count(*) FILTER (WHERE NOT passed)::int AS failed_cnt
-       FROM gatekeeper_audits, unnest(failure_flags || warning_flags) AS f
-       WHERE audited_at >= NOW() - INTERVAL '7 days'
-       GROUP BY f ORDER BY cnt DESC LIMIT 12`
+       ORDER BY sp.scored_at DESC LIMIT 30`,
+      [],
+      "recentShieldPreds"
     ),
     safeQuery<{
       mint_address: string;
@@ -482,7 +578,9 @@ async function buildSnapshot(
               ga.failure_flags, ga.warning_flags, ga.latency_ms, ga.audited_at
        FROM gatekeeper_audits ga
        LEFT JOIN tracked_tokens tt ON tt.mint_address = ga.mint_address
-       ORDER BY ga.audited_at DESC LIMIT 25`
+       ORDER BY ga.audited_at DESC LIMIT 25`,
+      [],
+      "recentGkAudits"
     ),
     safeQuery<{
       position_id: number;
@@ -501,7 +599,9 @@ async function buildSnapshot(
               pe.reason, pe.event_at
        FROM position_events pe
        LEFT JOIN positions p ON p.id = pe.position_id
-       ORDER BY pe.event_at DESC LIMIT 30`
+       ORDER BY pe.event_at DESC LIMIT 30`,
+      [],
+      "recentPosEvents"
     ),
     safeQuery<{
       id: number;
@@ -526,7 +626,9 @@ async function buildSnapshot(
               jupiter_quoted_impact_pct::float, cp_modeled_impact_pct::float,
               latency_drift_5s_pct::float, latency_drift_15s_pct::float,
               fill_ok, notes, trigger_at
-       FROM paper_fills ORDER BY trigger_at DESC LIMIT 25`
+       FROM paper_fills ORDER BY trigger_at DESC LIMIT 25`,
+      [],
+      "recentPaperFills"
     ),
     safeQuery<{
       id: number;
@@ -537,7 +639,9 @@ async function buildSnapshot(
       details: Record<string, unknown>;
     }>(
       `SELECT id, created_at, mode, event_type, sleeve, details
-       FROM risk_events ORDER BY created_at DESC LIMIT 20`
+       FROM risk_events ORDER BY created_at DESC LIMIT 20`,
+      [],
+      "recentRiskEvents"
     ),
     safeQuery<{
       source: string;
@@ -547,9 +651,12 @@ async function buildSnapshot(
       severity: string;
     }>(
       `SELECT source, channel_or_sub, gap_start, gap_end, severity
-       FROM collector_gaps ORDER BY gap_start DESC LIMIT 15`
+       FROM collector_gaps ORDER BY gap_start DESC LIMIT 15`,
+      [],
+      "recentGaps"
     ),
   ]);
+  const { gapCounts24h, onchain24h, shieldModels, shieldPredCounts, gkSummary24h, gkFlagRows } = slow;
 
   const openInCohort = new Set<number>(
     cohortPositions.filter((p) => p.status === "open").map((p) => Number(p.id))
@@ -854,7 +961,7 @@ export function startDashboard(): http.Server {
       }
 
       for (const { params, targets } of groups.values()) {
-        const snap = await buildSnapshot(params.cohort, params.chatId, params.authMode);
+        const snap = await getCachedSnapshot(params.cohort, params.chatId, params.authMode, true);
         const payload = formatSseEvent("snapshot", snap);
         for (const c of targets) {
           try {
@@ -873,7 +980,7 @@ export function startDashboard(): http.Server {
 
   const ensureStreamHub = () => {
     if (streamTimer) return;
-    streamTimer = setInterval(() => void broadcastSnapshots(), 1500);
+    streamTimer = setInterval(() => void broadcastSnapshots(), 4000);
     pingTimer = setInterval(() => {
       for (const c of sseClients) {
         try {
@@ -884,7 +991,7 @@ export function startDashboard(): http.Server {
       }
     }, 15_000);
 
-    // Also push immediately (debounced 250ms) on live migration/alert Redis events
+    // Push promptly (debounced 1500ms) on live migration/alert Redis events without flooding Postgres
     streamSub = new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
     streamSub.on("error", () => {});
     streamSub
@@ -895,7 +1002,7 @@ export function startDashboard(): http.Server {
       wakeTimer = setTimeout(() => {
         wakeTimer = null;
         void broadcastSnapshots();
-      }, 250);
+      }, 1500);
     });
   };
 
@@ -923,7 +1030,27 @@ export function startDashboard(): http.Server {
     const url = new URL(req.url || "/", "http://localhost");
 
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-      send(res, 200, fs.readFileSync(PAGE_PATH, "utf8"), "text/html; charset=utf-8");
+      send(res, 200, readDashboardHtml(), "text/html; charset=utf-8");
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/health") {
+      try {
+        await dbPool.query("SELECT 1");
+        send(
+          res,
+          200,
+          JSON.stringify({ ok: true, cohort: config.cohort, mode: config.executionMode, ts: Date.now() }),
+          "application/json"
+        );
+      } catch (err) {
+        send(
+          res,
+          503,
+          JSON.stringify({ ok: false, error: (err as Error).message }),
+          "application/json"
+        );
+      }
       return;
     }
 
@@ -935,12 +1062,18 @@ export function startDashboard(): http.Server {
       }
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
+        "Cache-Control": "no-cache, no-store, no-transform",
         Connection: "keep-alive",
         "X-Accel-Buffering": "no",
         "X-Content-Type-Options": "nosniff",
       });
       res.flushHeaders?.();
+      // Immediately flush an SSE comment frame so reverse proxies release the response stream
+      try {
+        res.write(": connected\n\n");
+      } catch {
+        return;
+      }
 
       const client: SseClient = {
         res,
@@ -957,7 +1090,7 @@ export function startDashboard(): http.Server {
       });
 
       try {
-        const initial = await buildSnapshot(client.cohort, client.chatId, client.authMode);
+        const initial = await getCachedSnapshot(client.cohort, client.chatId, client.authMode);
         if (!res.writableEnded) {
           res.write(formatSseEvent("snapshot", initial));
         }
@@ -974,7 +1107,7 @@ export function startDashboard(): http.Server {
         return;
       }
       try {
-        const snap = await buildSnapshot(
+        const snap = await getCachedSnapshot(
           url.searchParams.get("cohort"),
           authRes.chatId,
           authRes.authMode

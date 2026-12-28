@@ -14,7 +14,9 @@ const { Pool } = pg;
 
 export const dbPool = new Pool({
   connectionString: config.databaseUrl,
-  max: 5,
+  max: 10,
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 5_000,
 });
 
 export const redis = new Redis(config.redisUrl, {
@@ -153,38 +155,64 @@ export async function getTokenHistoryFromDb(mint: string): Promise<DbTokenHistor
   };
 }
 
-export async function getSystemStatus(): Promise<SystemStatus> {
-  const [snapRes, tokRes, gkRes] = await Promise.all([
-    dbPool.query(`
-      SELECT
-        count(*)::int AS total_snapshots,
-        count(DISTINCT snapshot_at)::int AS intervals_recorded,
-        max(snapshot_at) AS latest_snapshot
+let systemStatusCache: { at: number; value: SystemStatus } | null = null;
+const SYSTEM_STATUS_TTL_MS = 30_000;
+
+export async function getSystemStatus(opts: { forceFresh?: boolean } = {}): Promise<SystemStatus> {
+  if (!opts.forceFresh && systemStatusCache && Date.now() - systemStatusCache.at < SYSTEM_STATUS_TTL_MS) {
+    return systemStatusCache.value;
+  }
+
+  const [estRes, latestRes, tokRes, gkRes] = await Promise.all([
+    // Fast catalog estimate avoids multi-second full-table scans on large token_snapshots tables
+    dbPool.query<{ approx_rows: number }>(`
+      SELECT COALESCE(reltuples, 0)::bigint AS approx_rows
+      FROM pg_class
+      WHERE oid = to_regclass('public.token_snapshots')
+    `).catch(() => ({ rows: [{ approx_rows: 0 }] })),
+    // Uses idx_token_snapshots_time descending index scan (instant O(log N))
+    dbPool.query<{ latest_snapshot: Date | null }>(`
+      SELECT snapshot_at AS latest_snapshot
       FROM token_snapshots
+      ORDER BY snapshot_at DESC
+      LIMIT 1
     `),
-    dbPool.query(`
+    dbPool.query<{ total_tracked: number; real_migrations: number; actively_tracking: number }>(`
       SELECT
         count(*)::int AS total_tracked,
         count(*) FILTER (WHERE metadata->>'bootstrap' IS NULL)::int AS real_migrations,
         count(*) FILTER (WHERE status = 'tracking')::int AS actively_tracking
       FROM tracked_tokens
     `),
-    dbPool.query(`
+    // Bound recent GK-qualified lookup to 7d so query stays fast as snapshots grow
+    dbPool.query<{ gk_qualified: number }>(`
       SELECT count(DISTINCT mint_address)::int AS gk_qualified
       FROM token_snapshots
       WHERE gatekeeper_passed = TRUE
+        AND snapshot_at >= NOW() - INTERVAL '7 days'
     `),
   ]);
 
-  return {
-    totalSnapshots: snapRes.rows[0]?.total_snapshots || 0,
-    intervalsRecorded: snapRes.rows[0]?.intervals_recorded || 0,
-    latestSnapshotAt: snapRes.rows[0]?.latest_snapshot || null,
-    totalTrackedTokens: tokRes.rows[0]?.total_tracked || 0,
-    realMigrations: tokRes.rows[0]?.real_migrations || 0,
-    activelyTracking: tokRes.rows[0]?.actively_tracking || 0,
-    gatekeeperQualifiedTokens: gkRes.rows[0]?.gk_qualified || 0,
+  let totalSnapshots = Number(estRes.rows[0]?.approx_rows || 0);
+  if (totalSnapshots <= 0) {
+    const exact = await dbPool
+      .query<{ cnt: number }>(`SELECT count(*)::int AS cnt FROM token_snapshots`)
+      .catch(() => ({ rows: [{ cnt: 0 }] }));
+    totalSnapshots = Number(exact.rows[0]?.cnt || 0);
+  }
+  const latestSnapshotAt = latestRes.rows[0]?.latest_snapshot || null;
+
+  const value: SystemStatus = {
+    totalSnapshots,
+    intervalsRecorded: Math.max(0, Math.round(totalSnapshots / Math.max(1, Number(tokRes.rows[0]?.actively_tracking || 1)))),
+    latestSnapshotAt,
+    totalTrackedTokens: Number(tokRes.rows[0]?.total_tracked || 0),
+    realMigrations: Number(tokRes.rows[0]?.real_migrations || 0),
+    activelyTracking: Number(tokRes.rows[0]?.actively_tracking || 0),
+    gatekeeperQualifiedTokens: Number(gkRes.rows[0]?.gk_qualified || 0),
   };
+  systemStatusCache = { at: Date.now(), value };
+  return value;
 }
 
 /**
@@ -292,6 +320,131 @@ export async function hasPositionForMint(mint: string, strategy?: string): Promi
     [mint]
   );
   return (res.rowCount || 0) > 0;
+}
+
+export async function hasRecentPositionForMint(mint: string, withinHours = 24): Promise<boolean> {
+  const res = await dbPool.query(
+    `SELECT 1 FROM positions WHERE mint_address = $1 AND opened_at >= NOW() - ($2 * INTERVAL '1 hour') LIMIT 1`,
+    [mint, withinHours]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+export interface TokenLaunchContext {
+  bondingCurveFillSeconds: number | null;
+  creatorWallet: string | null;
+  creatorPriorTokens: number;
+  creatorPriorRugs: number;
+  creatorPriorWinners: number;
+}
+
+/**
+ * Loads Pump.fun bonding-curve fill timing and deployer/creator historical track record
+ * from `tracked_tokens`, `positions`, and `token_snapshots`.
+ */
+export async function getTokenLaunchContext(
+  mint: string,
+  hint?: { bondingCurveFillSeconds?: number | null; creatorWallet?: string | null }
+): Promise<TokenLaunchContext> {
+  let bondingCurveFillSeconds: number | null =
+    hint?.bondingCurveFillSeconds !== undefined && hint.bondingCurveFillSeconds !== null
+      ? Number(hint.bondingCurveFillSeconds)
+      : null;
+  let creatorWallet: string | null = hint?.creatorWallet ?? null;
+
+  try {
+    const tokRes = await dbPool.query<{ fill_sec: number | null; creator: string | null }>(
+      `
+      SELECT
+        CASE WHEN (metadata->>'bonding_curve_fill_seconds') ~ '^[0-9]+(\\.[0-9]+)?$'
+             THEN (metadata->>'bonding_curve_fill_seconds')::float
+             ELSE NULL END AS fill_sec,
+        COALESCE(metadata->>'creator_wallet', metadata->>'traderPublicKey', metadata->>'creator') AS creator
+      FROM tracked_tokens
+      WHERE mint_address = $1
+      LIMIT 1
+      `,
+      [mint]
+    );
+    if (tokRes.rows.length > 0) {
+      if (bondingCurveFillSeconds === null && tokRes.rows[0].fill_sec !== null) {
+        bondingCurveFillSeconds = Number(tokRes.rows[0].fill_sec);
+      }
+      if (!creatorWallet && tokRes.rows[0].creator) {
+        creatorWallet = tokRes.rows[0].creator;
+      }
+    }
+
+    if (!creatorWallet) {
+      return {
+        bondingCurveFillSeconds,
+        creatorWallet: null,
+        creatorPriorTokens: 0,
+        creatorPriorRugs: 0,
+        creatorPriorWinners: 0,
+      };
+    }
+
+    const repRes = await dbPool.query<{
+      prior_tokens: number;
+      prior_rugs: number;
+      prior_winners: number;
+    }>(
+      `
+      WITH creator_mints AS (
+        SELECT mint_address
+        FROM tracked_tokens
+        WHERE mint_address <> $1
+          AND COALESCE(metadata->>'creator_wallet', metadata->>'traderPublicKey', metadata->>'creator') = $2
+      ),
+      snap_outcome AS (
+        SELECT
+          cm.mint_address,
+          MAX(ts.liquidity_usd::float) AS max_liq,
+          MIN(ts.liquidity_usd::float) AS min_liq
+        FROM creator_mints cm
+        LEFT JOIN token_snapshots ts ON ts.mint_address = cm.mint_address
+        GROUP BY cm.mint_address
+      ),
+      pos_outcome AS (
+        SELECT
+          cm.mint_address,
+          BOOL_OR(p.exit_reason = 'LIQ_DRAIN_EXIT' OR p.net_pnl_pct <= -50) AS pos_rug,
+          BOOL_OR(p.net_pnl_pct >= 20) AS pos_win
+        FROM creator_mints cm
+        LEFT JOIN positions p ON p.mint_address = cm.mint_address AND p.status = 'closed'
+        GROUP BY cm.mint_address
+      )
+      SELECT
+        COUNT(*)::int AS prior_tokens,
+        COUNT(*) FILTER (
+          WHERE COALESCE(po.pos_rug, FALSE)
+             OR (so.max_liq >= 15000 AND so.min_liq < 5000)
+        )::int AS prior_rugs,
+        COUNT(*) FILTER (WHERE COALESCE(po.pos_win, FALSE))::int AS prior_winners
+      FROM creator_mints cm
+      LEFT JOIN snap_outcome so ON so.mint_address = cm.mint_address
+      LEFT JOIN pos_outcome po ON po.mint_address = cm.mint_address
+      `,
+      [mint, creatorWallet]
+    );
+    const row = repRes.rows[0];
+    return {
+      bondingCurveFillSeconds,
+      creatorWallet,
+      creatorPriorTokens: Number(row?.prior_tokens ?? 0),
+      creatorPriorRugs: Number(row?.prior_rugs ?? 0),
+      creatorPriorWinners: Number(row?.prior_winners ?? 0),
+    };
+  } catch {
+    return {
+      bondingCurveFillSeconds,
+      creatorWallet,
+      creatorPriorTokens: 0,
+      creatorPriorRugs: 0,
+      creatorPriorWinners: 0,
+    };
+  }
 }
 
 const POSITION_SELECT_COLS = `

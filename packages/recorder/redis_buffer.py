@@ -68,12 +68,13 @@ class RedisPublishBuffer:
 
 
 class LaunchTimestampCache:
-    """Bounded TTL cache recording Pump.fun token creation times for fill-speed calculation."""
+    """Bounded TTL cache recording Pump.fun token creation times and creators for fill-speed & deployer tracking."""
 
     def __init__(self, *, max_entries: int = 20_000, ttl_seconds: float = 72 * 3600.0) -> None:
         self._max_entries = max_entries
         self._ttl_seconds = ttl_seconds
         self._entries: OrderedDict[str, datetime] = OrderedDict()
+        self._creators: dict[str, str] = {}
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -83,21 +84,33 @@ class LaunchTimestampCache:
             oldest_mint, oldest_dt = next(iter(self._entries.items()))
             if (now_dt - oldest_dt).total_seconds() > self._ttl_seconds:
                 self._entries.pop(oldest_mint, None)
+                self._creators.pop(oldest_mint, None)
             else:
                 break
 
-    def record(self, mint: str, created_at: datetime | None = None) -> None:
+    def record(
+        self,
+        mint: str,
+        created_at: datetime | None = None,
+        creator: str | None = None,
+    ) -> None:
         if not mint:
             return
         now_dt = created_at or datetime.now(timezone.utc)
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
         self._evict_expired(now_dt)
+        if creator and mint not in self._creators:
+            self._creators[mint] = creator
         if mint in self._entries:
             return
         if len(self._entries) >= self._max_entries:
-            self._entries.popitem(last=False)
+            evicted_mint, _ = self._entries.popitem(last=False)
+            self._creators.pop(evicted_mint, None)
         self._entries[mint] = now_dt
+
+    def get_creator(self, mint: str) -> str | None:
+        return self._creators.get(mint)
 
     def fill_seconds(self, mint: str, migrated_at: datetime | None = None) -> float | None:
         created_at = self._entries.get(mint)
@@ -109,5 +122,6 @@ class LaunchTimestampCache:
         elapsed = (mig_dt - created_at).total_seconds()
         if elapsed < 0 or elapsed > self._ttl_seconds:
             self._entries.pop(mint, None)
+            self._creators.pop(mint, None)
             return None
         return round(elapsed, 2)

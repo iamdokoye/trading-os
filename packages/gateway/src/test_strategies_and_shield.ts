@@ -9,16 +9,17 @@ import {
   loadStaticShieldFeatures,
   pickStaticFeatures,
   scoreWithShield,
+  type ShieldArtifact,
   type ShieldFeatures,
 } from "./shield.js";
-import { shouldRunExecPreEntryShield } from "./worker-exec.js";
+import { exitTipForPosition, shouldRunExecPreEntryShield } from "./worker-exec.js";
 import {
   evaluateCompressionBreakout,
   evaluateExp001Confluence,
   evaluateExp003Breakout,
   type Bar15m,
 } from "./strategies_conservative.js";
-import { evaluateSnipeVelocity } from "./worker-snipe.js";
+import { evaluateLaunchContext, evaluateSnipeVelocity } from "./worker-snipe.js";
 import { checkEntryDrift, shouldRefreshJupiterMark } from "./exit_pricing.js";
 import { evaluateBuyImpactGate } from "./jito.js";
 import {
@@ -55,11 +56,11 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   };
 }
 
-// 1. Snipe sleeve volatility-scaled stop (-18% holds on thin $18k pool, -23% exits) + House Money TP1
+// 1. Snipe sleeve v5 stops (-14% on >=$25k, -18% on <$25k), +18% breakeven lock, clean 50/25/25 TP, exhaustion & dead-snipe cut
 {
-  const snipePos = makePos("snipe_migration", 18000);
-  const holdNoise = evaluateExitDecision(snipePos, {
-    priceUsd: 0.82, // -18%, within -22% thin-snipe volatility band
+  const thinSnipe = { ...makePos("snipe_migration", 18000), openedAt: new Date(Date.now() - 3 * 60 * 1000) };
+  const holdThinNoise = evaluateExitDecision(thinSnipe, {
+    priceUsd: 0.84, // -16%, within -18% thin-snipe volatility band
     liquidityUsd: 17500,
     volume5mUsd: 8000,
     buys5m: 15,
@@ -67,10 +68,10 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     priceChange5mPct: -5,
     observedAt: new Date(),
   });
-  assert.equal(holdNoise.action, "HOLD");
+  assert.equal(holdThinNoise.action, "HOLD");
 
-  const hardOut = evaluateExitDecision(snipePos, {
-    priceUsd: 0.77, // -23%, exceeds -22% floor
+  const thinHardOut = evaluateExitDecision(thinSnipe, {
+    priceUsd: 0.81, // -19%, exceeds -18% thin-snipe floor
     liquidityUsd: 17500,
     volume5mUsd: 8000,
     buys5m: 10,
@@ -78,11 +79,39 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     priceChange5mPct: -12,
     observedAt: new Date(),
   });
-  assert.equal(hardOut.action, "HARD_STOP");
+  assert.equal(thinHardOut.action, "HARD_STOP");
 
+  const snipePos = makePos("snipe_migration", 30000);
+  const liquidHardOut = evaluateExitDecision(snipePos, {
+    priceUsd: 0.85, // -15%, exceeds -14% >=$25k snipe floor
+    liquidityUsd: 29000,
+    volume5mUsd: 8000,
+    buys5m: 10,
+    sells5m: 18,
+    priceChange5mPct: -12,
+    observedAt: new Date(),
+  });
+  assert.equal(liquidHardOut.action, "HARD_STOP");
+
+  // Early 10m dead-snipe cut: >=10m old, never reached +5%, currently <= -6% -> TIME_EXIT before -14% hard stop
+  const deadSnipeCut = evaluateExitDecision(
+    { ...snipePos, openedAt: new Date(Date.now() - 11 * 60 * 1000), peakPriceUsd: 1.03 },
+    {
+      priceUsd: 0.93, // -7%
+      liquidityUsd: 29000,
+      volume5mUsd: 5000,
+      buys5m: 10,
+      sells5m: 12,
+      priceChange5mPct: -4,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(deadSnipeCut.action, "TIME_EXIT");
+
+  // TP1 at +25% sells exactly 50% (so TP2 at +85% executes a clean 25% slice, no 10% dust leg)
   const earlyTp1 = evaluateExitDecision(snipePos, {
-    priceUsd: 1.26, // +26% -> triggers lowered snipe TP1 (25%)
-    liquidityUsd: 24000,
+    priceUsd: 1.26, // +26% -> triggers snipe TP1 (25%)
+    liquidityUsd: 35000,
     volume5mUsd: 15000,
     buys5m: 30,
     sells5m: 10,
@@ -90,18 +119,53 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     observedAt: new Date(),
   });
   assert.equal(earlyTp1.action, "PARTIAL_TP");
+  assert.equal(earlyTp1.sellPctOfOriginal, 50);
 
-  const houseMoney = evaluateExitDecision(snipePos, {
-    priceUsd: 1.65, // +65% -> triggers snipe TP1 & sells >= 61% to recover 100% principal
-    liquidityUsd: 24000,
-    volume5mUsd: 25000,
-    buys5m: 40,
-    sells5m: 10,
-    priceChange5mPct: 35,
-    observedAt: new Date(),
-  });
-  assert.equal(houseMoney.action, "PARTIAL_TP");
-  assert.ok(houseMoney.sellPctOfOriginal >= 60);
+  const snipeTp2 = evaluateExitDecision(
+    { ...snipePos, tp1Taken: true, remainingPct: 50, peakPriceUsd: 1.88 },
+    {
+      priceUsd: 1.88, // +88% -> triggers snipe TP2 (85%) selling 25% & keeping 25% moonbag
+      liquidityUsd: 45000,
+      volume5mUsd: 25000,
+      buys5m: 40,
+      sells5m: 15,
+      priceChange5mPct: 35,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(snipeTp2.action, "PARTIAL_TP");
+  assert.equal(snipeTp2.sellPctOfOriginal, 25);
+  assert.equal(snipeTp2.markTp2, true);
+
+  // Dust guard: if remainingPct is only 35% (e.g. legacy position), TP2 skips 10% dust sell
+  const noDustTp2 = evaluateExitDecision(
+    { ...snipePos, tp1Taken: true, remainingPct: 35, peakPriceUsd: 1.9 },
+    {
+      priceUsd: 1.9,
+      liquidityUsd: 45000,
+      volume5mUsd: 25000,
+      buys5m: 40,
+      sells5m: 15,
+      priceChange5mPct: 35,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(noDustTp2.action, "HOLD");
+
+  // Layer 3 MOMENTUM_EXHAUSTION fires on snipe distribution (gain >= 25%, dd >= 12%, sells/buys >= 1.15)
+  const exhaustHit = evaluateExitDecision(
+    { ...snipePos, tp1Taken: true, remainingPct: 50, peakPriceUsd: 1.55 },
+    {
+      priceUsd: 1.34, // +34% gain, -13.5% off peak (inside 18% trail, caught by exhaustion!)
+      liquidityUsd: 38000,
+      volume5mUsd: 20000,
+      buys5m: 20,
+      sells5m: 25, // 1.25x sell pressure >= 1.15x
+      priceChange5mPct: -8,
+      observedAt: new Date(),
+    }
+  );
+  assert.equal(exhaustHit.action, "MOMENTUM_EXHAUSTION");
 
   // Stop must NOT ratchet to a -5% loss at +16% peak; at +22% peak it ratchets to +2% true breakeven
   const consPos = makePos("exp-002-managed-5layer", 30000);
@@ -133,13 +197,12 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   );
   assert.equal(above20Peak.action, "TRAIL_STOP");
 
-  // Snipe runner protections: (a) +24% peak before TP1 tightens to -8% rather than getting wicked at +2%,
-  // (b) winning snipe after 150m (> 120m old cap) keeps riding under trailing stop instead of TIME_EXIT.
-  const preTp1Dip = evaluateExitDecision(
-    { ...snipePos, peakPriceUsd: 1.24 },
+  // Snipe +18%..+24% peak locks breakeven (+2%) so strong early spikes never reverse into -12% losses!
+  const preTp1BreakevenLock = evaluateExitDecision(
+    { ...snipePos, peakPriceUsd: 1.22 },
     {
-      priceUsd: 0.98, // -2% holds (within -8% pre-TP1 floor)
-      liquidityUsd: 24000,
+      priceUsd: 1.01, // +1% drops below +2% locked breakeven -> TRAIL_STOP (no more -8% reversal trap!)
+      liquidityUsd: 30000,
       volume5mUsd: 15000,
       buys5m: 20,
       sells5m: 15,
@@ -147,7 +210,7 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
       observedAt: new Date(),
     }
   );
-  assert.equal(preTp1Dip.action, "HOLD");
+  assert.equal(preTp1BreakevenLock.action, "TRAIL_STOP");
 
   // (b) winning locked-profit runner keeps riding even at 600m (never TIME_EXIT), while unlocked unproven snipe exits at 125m.
   const snipeRunner600m = evaluateExitDecision(
@@ -155,11 +218,11 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
       ...snipePos,
       openedAt: new Date(Date.now() - 600 * 60 * 1000),
       tp1Taken: true,
-      remainingPct: 35,
+      remainingPct: 50,
       peakPriceUsd: 1.45,
     },
     {
-      priceUsd: 1.32, // +32% (only -9% off peak, inside 22% runner trail) -> HOLD beyond any clock horizon
+      priceUsd: 1.32, // +32% (only -9% off peak, inside 18% runner trail) -> HOLD beyond any clock horizon
       liquidityUsd: 30000,
       volume5mUsd: 12000,
       buys5m: 20,
@@ -178,7 +241,7 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
       peakPriceUsd: 1.12,
     },
     {
-      priceUsd: 1.04, // never unlocked TP1 or +20% stop -> still frees slot at 120m TIME_EXIT
+      priceUsd: 1.04, // never unlocked TP1 or +18% stop -> still frees slot at 120m TIME_EXIT
       liquidityUsd: 30000,
       volume5mUsd: 12000,
       buys5m: 20,
@@ -188,6 +251,12 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     }
   );
   assert.equal(snipeUnlocked125m.action, "TIME_EXIT");
+
+  // Action-tiered exit tips cut routine TP/TIME tip drag sharply vs emergency exits
+  assert.equal(exitTipForPosition({ strategy: "snipe_migration", entrySol: 0.05 }, "PARTIAL_TP"), 0.00015);
+  assert.equal(exitTipForPosition({ strategy: "snipe_migration", entrySol: 0.05 }, "TIME_EXIT"), 0.00015);
+  assert.equal(exitTipForPosition({ strategy: "snipe_migration", entrySol: 0.05 }, "HARD_STOP"), 0.0003);
+  assert.equal(exitTipForPosition({ strategy: "snipe_migration", entrySol: 0.05 }, "LIQ_DRAIN_EXIT"), 0.0005);
 }
 
 // 2. Predictive Shield emergency dump exit
@@ -226,7 +295,7 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   assert.equal(forcedDump.action, "PREDICTIVE_DUMP_EXIT");
   assert.equal(forcedDump.closesPosition, true);
 
-  // Healthy winning runner (+25%, net buyers) must NOT panic-exit on pDump5m alone unless pRug >= 0.92
+  // Healthy winning runner (+25%, net buyers) AND fresh high-volume launch (-1%, 4x buys>sells) must NOT panic-exit on pDump5m alone
   const healthyRunner = evaluateExitDecision(pos, {
     priceUsd: 1.25,
     liquidityUsd: 35000,
@@ -238,6 +307,27 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     shieldScore: { ...shield, pRug: 0.45, emergencyExit: true, pDump5m: 0.91, reasons: ["imminent_dump_prob(91.0%)"] },
   });
   assert.equal(healthyRunner.action, "HOLD");
+
+  const freshHighVolLaunch = evaluateExitDecision(pos, {
+    priceUsd: 0.99, // -1% right after entry, strong net buying (4:1)
+    liquidityUsd: 35000,
+    volume5mUsd: 120000,
+    buys5m: 400,
+    sells5m: 100,
+    priceChange5mPct: 2,
+    observedAt: new Date(),
+    shieldScore: { ...shield, pRug: 0.40, emergencyExit: true, pDump5m: 0.91, reasons: ["imminent_dump_prob(91.0%)"] },
+  });
+  assert.equal(freshHighVolLaunch.action, "HOLD");
+
+  // Deterministic top-10 concentration safeguard when champion.json has 0 weight on top_10_holder_pct
+  const concentratedShield = scoreWithShield(
+    { ...feats, log_liq_usd: Math.log1p(90_000), top_10_holder_pct: 42 },
+    { maxRugProb: 0.48, emergencyDumpProb: 0.88 }
+  );
+  assert.equal(concentratedShield.blockEntry, true);
+  assert.ok(concentratedShield.pRug >= 0.60);
+  assert.ok(concentratedShield.reasons.some((r) => r.startsWith("concentrated_top10")));
 
   // Mixed-script homoglyph ("SОL") triggers spoof; legitimate CJK/accented ticker does not
   assert.equal(extractTokenTextSignals("SОL", "Fake Sol", false).has_unicode_spoof, 1);
@@ -325,15 +415,16 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
       pairAddress: "PoolSnipe",
       baseToken: { address: "MintSnipe", symbol: "SNIP", name: "Snipe Token" },
       quoteToken: { address: "So11111111111111111111111111111111111111112", symbol: "SOL" },
+      volume: { m5: 18_000 }, // $400 avg tx across 45 txns -> clean organic flow
       txns: { m5: { buys: 35, sells: 10 } },
       priceChange: { m5: 18 },
     },
   };
   const vel = evaluateSnipeVelocity(tok);
   assert.equal(vel.eligible, true);
-  assert.ok(vel.dynamicJitoTipSol >= 0.0005 && vel.dynamicJitoTipSol <= 0.0012);
+  assert.ok(vel.dynamicJitoTipSol >= 0.0004 && vel.dynamicJitoTipSol <= 0.0008);
 
-  // Rejects thin <$25k pools, low <30 buy count, and vertical >120% chases
+  // Rejects thin <$25k pools, low <30 buy count, one-sided sells < 5, micro-tx bump bots (<$25/tx), spoofed buy ratios, and vertical >120% chases
   assert.equal(evaluateSnipeVelocity({ ...tok, liquidityUsd: 20_000 }).eligible, false);
   assert.equal(
     evaluateSnipeVelocity({
@@ -342,6 +433,29 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     }).eligible,
     false
   );
+  assert.equal(
+    evaluateSnipeVelocity({
+      ...tok,
+      rawPair: { ...tok.rawPair!, txns: { m5: { buys: 40, sells: 2 } } },
+    }).eligible,
+    false
+  );
+  // Micro-tx bump-bot trap (e.g. 600 buys / 30 sells on $9,000 vol = $14.3/tx)
+  const bumpBot = evaluateSnipeVelocity({
+    ...tok,
+    rawPair: { ...tok.rawPair!, volume: { m5: 9_000 }, txns: { m5: { buys: 600, sells: 30 } } },
+  });
+  assert.equal(bumpBot.eligible, false);
+  assert.match(bumpBot.reason, /bump-bot/);
+
+  // Extreme spoofed buy ratio (>8x at <$50/tx, e.g. 400 buys / 20 sells on $15,000 = $35.7/tx)
+  const spoofRatio = evaluateSnipeVelocity({
+    ...tok,
+    rawPair: { ...tok.rawPair!, volume: { m5: 15_000 }, txns: { m5: { buys: 400, sells: 20 } } },
+  });
+  assert.equal(spoofRatio.eligible, false);
+  assert.match(spoofRatio.reason, /Spoofed buy ratio/);
+
   assert.equal(
     evaluateSnipeVelocity({
       ...tok,
@@ -752,6 +866,129 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     warnings: [],
   });
   assert.equal(nullTop10.top_10_holder_pct, 0);
+}
+
+// Launch forensics (curve fill timing + deployer track record) & Schema v3 GBDT scoring
+{
+  // Blocks sub-20s instant coordinated curve fill
+  const instantFill = evaluateLaunchContext({
+    bondingCurveFillSeconds: 12,
+    creatorWallet: "Creator11111111111111111111111111111111111",
+    creatorPriorTokens: 0,
+    creatorPriorRugs: 0,
+    creatorPriorWinners: 0,
+  });
+  assert.equal(instantFill.allowed, false);
+  assert.match(instantFill.reason, /Instant coordinated/);
+
+  // Blocks >12h stale zombie curve fill
+  const staleFill = evaluateLaunchContext({
+    bondingCurveFillSeconds: 14 * 3600,
+    creatorWallet: null,
+    creatorPriorTokens: 0,
+    creatorPriorRugs: 0,
+    creatorPriorWinners: 0,
+  });
+  assert.equal(staleFill.allowed, false);
+  assert.match(staleFill.reason, /Stale zombie/);
+
+  // Blocks serial rugger deployer (>=2 rugs, 0 winners)
+  const serialRugger = evaluateLaunchContext({
+    bondingCurveFillSeconds: 240,
+    creatorWallet: "Rugger111111111111111111111111111111111111",
+    creatorPriorTokens: 3,
+    creatorPriorRugs: 2,
+    creatorPriorWinners: 0,
+  });
+  assert.equal(serialRugger.allowed, false);
+  assert.match(serialRugger.reason, /Serial rugger/);
+
+  // Boosts clean repeat creator + organic 1m-30m fill
+  const cleanCreator = evaluateLaunchContext({
+    bondingCurveFillSeconds: 300,
+    creatorWallet: "Clean1111111111111111111111111111111111111",
+    creatorPriorTokens: 2,
+    creatorPriorRugs: 0,
+    creatorPriorWinners: 2,
+  });
+  assert.equal(cleanCreator.allowed, true);
+  assert.equal(cleanCreator.scoreDelta, 13);
+
+  // Schema v3 GBDT evaluation + 30m upside gate
+  const gbdtArtifact: ShieldArtifact = {
+    schema_version: 3,
+    model_version: "shield-gbdt-test",
+    feature_names: ["log_avg_tx_usd", "top_10_holder_pct"],
+    heads: {
+      is_rug: {
+        model_type: "gbdt",
+        base_score: 0,
+        learning_rate: 1.0,
+        feature_importances: [0.5, 0.5],
+        // Low avg_tx (< 3.2 ~= $24) -> +2.0 logit (high rug); else -2.0 logit (low rug)
+        trees: [{ f: 0, thr: 3.2, l: { v: 2.0 }, r: { v: -2.0 } }],
+      },
+      is_dump_5m: {
+        model_type: "gbdt",
+        base_score: -1.5,
+        learning_rate: 1.0,
+        feature_importances: [1.0, 0.0],
+        trees: [{ v: 0 }],
+      },
+      is_winner_2x: {
+        model_type: "gbdt",
+        base_score: -0.5,
+        learning_rate: 1.0,
+        feature_importances: [1.0, 0.0],
+        trees: [{ v: 0 }],
+      },
+      is_winner_30pct_30m: {
+        model_type: "gbdt",
+        base_score: 0,
+        learning_rate: 1.0,
+        feature_importances: [1.0, 0.0],
+        trees: [{ f: 0, thr: 3.2, l: { v: -2.0 }, r: { v: 1.5 } }],
+      },
+    },
+  };
+  const baseFeats: ShieldFeatures = {
+    log_liq_usd: Math.log1p(30_000),
+    liq_to_fdv_ratio: 0.2,
+    liq_change_5m_pct: 0,
+    liq_drawdown_peak_pct: 0,
+    ret_5m_pct: 5,
+    price_drawdown_peak_pct: 0,
+    vol_1h_to_liq_ratio: 2,
+    vol_5m_to_liq_ratio: 0.5,
+    buys_sells_imbalance: 0.4,
+    tx_velocity_5m: 80,
+    top_10_holder_pct: 15,
+    mint_revoked: 1,
+    freeze_revoked: 1,
+    lp_burned_or_locked: 1,
+    has_socials: 1,
+    has_unicode_spoof: 0,
+    copycat_ticker_count: 0,
+    symbol_hype_score: 0,
+    log_avg_tx_usd: Math.log1p(12), // bump bot
+  };
+  const bumpScored = scoreWithShield(
+    baseFeats,
+    { maxRugProb: 0.48, emergencyDumpProb: 0.88, minWinner30mProb: 0.25 },
+    gbdtArtifact
+  );
+  assert.equal(bumpScored.blockEntry, true);
+  assert.ok(bumpScored.pRug > 0.80);
+  assert.ok((bumpScored.pWinner30m ?? 1) < 0.20);
+
+  const organicScored = scoreWithShield(
+    { ...baseFeats, log_avg_tx_usd: Math.log1p(60) },
+    { maxRugProb: 0.48, emergencyDumpProb: 0.88, minWinner30mProb: 0.25 },
+    gbdtArtifact
+  );
+  assert.equal(organicScored.blockEntry, false);
+  assert.ok(organicScored.pRug < 0.20);
+  assert.ok((organicScored.pWinner30m ?? 0) > 0.75);
 }
 
 console.log("✅ All strategies, predictive shield, and smart exit unit tests passed");

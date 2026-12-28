@@ -437,6 +437,8 @@ export async function scanExp003Breakouts(minLiquidityUsd = 50_000): Promise<num
       rationale: sig.reason,
       minLiquidityUsd,
       maxRugProb: 0.65,
+      enforceTop10Cap: true,
+      preventCrossStrategyChasingHours: 24,
     });
     exp003Cooldown.set(mint, now + 24 * 60 * 60 * 1000);
     if (out.enqueued) emitted++;
@@ -470,6 +472,8 @@ export async function scanExp004CompressionBreakouts(minLiquidityUsd = 35_000): 
       minLiquidityUsd,
       maxRugProb: 0.65,
       minWinner2xProb: 0.11,
+      enforceTop10Cap: true,
+      preventCrossStrategyChasingHours: 24,
     });
     exp004Cooldown.set(mint, now + 24 * 60 * 60 * 1000);
     if (out.enqueued) emitted++;

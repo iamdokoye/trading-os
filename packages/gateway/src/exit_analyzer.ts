@@ -95,37 +95,35 @@ export function evaluateExitDecision(
       ? ((newPeakPriceUsd - tick.priceUsd) / newPeakPriceUsd) * 100
       : 0;
 
-  // Volatility-normalized initial hard stop: thin snipes get slightly wider wiggle room to avoid noise wicks,
-  // while conservative positions use config.hardStopPct (15%).
+  // Volatility-normalized initial hard stop: tighter snipe floor (-14% on >=$25k pools, -18% on thinner pools)
+  // accounts for ~2-3% live slippage overshoot so realized stops stay near -16% instead of -22%.
   const initialHardStopPct = isSnipe
     ? pos.entryLiquidityUsd < 25000
-      ? Math.max(config.hardStopPct, 22)
-      : Math.max(config.hardStopPct, 18)
+      ? Math.max(config.hardStopPct, 18)
+      : Math.min(config.hardStopPct, 14)
     : config.hardStopPct;
 
   const tp1TargetPct = isSnipe ? 25 : config.tp1GainPct;
-  const tp2TargetPct = isSnipe ? 100 : config.tp2GainPct;
+  const tp2TargetPct = isSnipe ? 85 : config.tp2GainPct;
 
   // Compute dynamic stop-loss price floor
   let activeStopPriceUsd = pos.entryPriceUsd * (1 - initialHardStopPct / 100);
   if (pos.tp2Taken || peakGainPct >= tp2TargetPct) {
-    // Post-TP2 runner/moonbag trail: snipes get 18% trail floored at +60%, standard gets 12% floored at +40%
+    // Post-TP2 runner/moonbag trail: snipes get 15% trail floored at +55%, standard gets 12% floored at +40%
     activeStopPriceUsd = Math.max(
-      newPeakPriceUsd * (isSnipe ? 0.82 : 0.88),
-      pos.entryPriceUsd * (isSnipe ? 1.6 : 1.4)
+      newPeakPriceUsd * (isSnipe ? 0.85 : 0.88),
+      pos.entryPriceUsd * (isSnipe ? 1.55 : 1.4)
     );
   } else if (pos.tp1Taken || peakGainPct >= tp1TargetPct) {
-    // Post-TP1 trail: snipes get wider 22% room on remaining house-money bag so normal swings don't shake out runners
+    // Post-TP1 trail: snipes get 18% trail floored at +4% (buffer against live slippage gaps), standard 15% floored at +2%
     activeStopPriceUsd = Math.max(
-      newPeakPriceUsd * (isSnipe ? 0.78 : 0.85),
-      pos.entryPriceUsd * 1.02
+      newPeakPriceUsd * (isSnipe ? 0.82 : 0.85),
+      pos.entryPriceUsd * (isSnipe ? 1.04 : 1.02)
     );
-  } else if (peakGainPct >= 20) {
-    // Standard: ratchet to +2% breakeven; Snipe (between +20% and +25% TP1): tighten stop to -8% so wicks don't clip before TP1 fires
-    activeStopPriceUsd = Math.max(
-      activeStopPriceUsd,
-      pos.entryPriceUsd * (isSnipe ? 0.92 : 1.02)
-    );
+  } else if (peakGainPct >= (isSnipe ? 18 : 20)) {
+    // Lock breakeven (+2% to cover exit fee/tip) once a position proves >= +18% (snipe) or +20% (standard)
+    // so strong initial spikes never round-trip into double-digit losses.
+    activeStopPriceUsd = Math.max(activeStopPriceUsd, pos.entryPriceUsd * 1.02);
   }
 
   const base = {
@@ -188,13 +186,15 @@ export function evaluateExitDecision(
   }
 
   // ── LAYER 1B: PREDICTIVE SHIELD EARLY DUMP / RUG ESCAPE ──
-  // Require either extreme rug risk (pRug >= 0.92) or market weakness confirmation so healthy
-  // high-velocity runners aren't panic-sold solely because high volume raises pDump5m.
+  // Require either extreme rug risk (pRug >= 0.92) or confirmed market weakness (net selling or real drawdown)
+  // so healthy high-volume launches aren't panic-sold seconds after entry on volume-driven pDump5m alone.
   const dumpConfirmed =
     tick.shieldScore &&
     (tick.shieldScore.pRug >= 0.92 ||
       (tick.shieldScore.emergencyExit &&
-        (gainPct < 10 || tick.sells5m > tick.buys5m || drawdownFromPeakPct >= 5)));
+        ((tick.sells5m > tick.buys5m && gainPct < 5) ||
+          drawdownFromPeakPct >= 8 ||
+          gainPct <= -8)));
   if (dumpConfirmed && tick.shieldScore) {
     return {
       ...base,
@@ -206,42 +206,44 @@ export function evaluateExitDecision(
   }
 
   // ── LAYER 2: TIERED PARTIAL TAKE-PROFITS ("HOUSE MONEY" RECOVERY & MOONBAG) ──
-  if (!pos.tp2Taken && gainPct >= tp2TargetPct && pos.remainingPct > 25) {
+  if (!pos.tp2Taken && gainPct >= tp2TargetPct && pos.remainingPct >= 45) {
     const sellAmt = Math.min(pos.remainingPct - 25, pos.tp1Taken ? 25 : 75);
-    return {
-      ...base,
-      action: "PARTIAL_TP",
-      sellPctOfOriginal: sellAmt,
-      closesPosition: false,
-      markTp1: true,
-      markTp2: true,
-      reason: `Tier-2 Take Profit hit (+${gainPct.toFixed(1)}%): selling ${sellAmt}% (keeping 25% moonbag with 12% trail).`,
-    };
+    if (sellAmt >= 20) {
+      return {
+        ...base,
+        action: "PARTIAL_TP",
+        sellPctOfOriginal: sellAmt,
+        closesPosition: false,
+        markTp1: true,
+        markTp2: true,
+        reason: `Tier-2 Take Profit hit (+${gainPct.toFixed(1)}%): selling ${sellAmt}% (keeping 25% moonbag with ${isSnipe ? 15 : 12}% trail).`,
+      };
+    }
   }
 
   if (!pos.tp1Taken && gainPct >= tp1TargetPct && pos.remainingPct >= 50) {
-    // Recover initial principal ("house money") on snipes when gain allows, else sell 50%
-    const sellAmt = isSnipe
-      ? Math.min(65, Math.max(50, Math.ceil(100 / (1 + gainPct / 100))))
-      : 50;
+    // Sell 50% at TP1 so runners retain 50% upside and TP2 (+85%) executes a clean 25% slice instead of a 10% dust leg
+    const sellAmt = 50;
     return {
       ...base,
       action: "PARTIAL_TP",
       sellPctOfOriginal: sellAmt,
       closesPosition: false,
       markTp1: true,
-      reason: `Tier-1 Take Profit hit (+${gainPct.toFixed(1)}%): selling ${sellAmt}% & ratcheting stop-loss to breakeven.`,
+      reason: `Tier-1 Take Profit hit (+${gainPct.toFixed(1)}%): selling ${sellAmt}% & ratcheting stop-loss to +${isSnipe ? 4 : 2}% floor.`,
     };
   }
 
   // ── LAYER 3: MOMENTUM EXHAUSTION / SELL-WALL DISTRIBUTION EXIT ──
   const sellRatio = tick.sells5m / Math.max(1, tick.buys5m);
-  const exhaustMinGain = isSnipe ? 35 : 15;
-  const exhaustMinDrawdown = isSnipe ? 14 : 8;
+  const exhaustMinGain = isSnipe ? 25 : 15;
+  const exhaustMinDrawdown = isSnipe ? 12 : 8;
+  const exhaustMinSellRatio = isSnipe ? 1.15 : 1.5;
+  const exhaustMinSells = isSnipe ? 15 : 10;
   if (
     gainPct >= exhaustMinGain &&
-    tick.sells5m >= 10 &&
-    sellRatio >= 1.8 &&
+    tick.sells5m >= exhaustMinSells &&
+    sellRatio >= exhaustMinSellRatio &&
     drawdownFromPeakPct >= exhaustMinDrawdown
   ) {
     return {
@@ -249,13 +251,13 @@ export function evaluateExitDecision(
       action: "MOMENTUM_EXHAUSTION",
       sellPctOfOriginal: pos.remainingPct,
       closesPosition: true,
-      reason: `Profit lock on distribution: +${gainPct.toFixed(1)}% gain, ${tick.sells5m} sells vs ${tick.buys5m} buys (${sellRatio.toFixed(1)}x sell wall), -${drawdownFromPeakPct.toFixed(1)}% off peak.`,
+      reason: `Profit lock on distribution: +${gainPct.toFixed(1)}% gain, ${tick.sells5m} sells vs ${tick.buys5m} buys (${sellRatio.toFixed(2)}x sell pressure), -${drawdownFromPeakPct.toFixed(1)}% off peak.`,
     };
   }
 
   // ── LAYER 4: DYNAMIC TRAILING STOP / HARD STOP FLOOR ──
   if (tick.priceUsd <= activeStopPriceUsd) {
-    const isTrailing = pos.tp1Taken || peakGainPct >= 20;
+    const isTrailing = pos.tp1Taken || peakGainPct >= (isSnipe ? 18 : 20);
     return {
       ...base,
       action: isTrailing ? "TRAIL_STOP" : "HARD_STOP",
@@ -282,6 +284,17 @@ export function evaluateExitDecision(
       sellPctOfOriginal: pos.remainingPct,
       closesPosition: true,
       reason: `Max hold horizon (${effectiveMaxHold}m) reached at ${gainPct >= 0 ? "+" : ""}${gainPct.toFixed(1)}%.`,
+    };
+  }
+
+  // Early dead-snipe cut: if a fresh migration fails to push +5% within 10m and is bleeding <= -6%, cut before -16%+ hard stop.
+  if (!hasLockedProfitRunner && isSnipe && ageMinutes >= 10 && peakGainPct < 5 && gainPct <= -6) {
+    return {
+      ...base,
+      action: "TIME_EXIT",
+      sellPctOfOriginal: pos.remainingPct,
+      closesPosition: true,
+      reason: `No follow-through (${ageMinutes.toFixed(0)}m open, peak +${peakGainPct.toFixed(1)}%, now ${gainPct.toFixed(1)}%): cutting dead snipe early.`,
     };
   }
 

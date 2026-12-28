@@ -142,9 +142,18 @@ class MigrationListener:
 
         assert pool_address is not None
         fill_seconds = self.launch_cache.fill_seconds(mint, migrated_at)
+        raw_creator = (
+            self.launch_cache.get_creator(mint)
+            or raw_data.get("traderPublicKey")
+            or raw_data.get("creator")
+            or raw_data.get("deployer")
+        )
+        creator_wallet = raw_creator if is_valid_solana_address(raw_creator) else None
         enriched_meta = dict(raw_data)
         if fill_seconds is not None:
             enriched_meta["bonding_curve_fill_seconds"] = fill_seconds
+        if creator_wallet is not None:
+            enriched_meta["creator_wallet"] = creator_wallet
 
         inserted = await register_migration(
             pool=self.db_pool,
@@ -178,6 +187,7 @@ class MigrationListener:
                         "name": name,
                         "migrated_at": migrated_at.isoformat(),
                         "bonding_curve_fill_seconds": fill_seconds,
+                        "creator_wallet": creator_wallet,
                     }),
                 )
 
@@ -197,7 +207,9 @@ class MigrationListener:
             # bonding-curve tokens as migrated pools.
             tx_type = data.get("txType")
             if tx_type == "create":
-                self.launch_cache.record(mint)
+                raw_creator = data.get("traderPublicKey") or data.get("creator") or data.get("deployer")
+                creator = raw_creator if is_valid_solana_address(raw_creator) else None
+                self.launch_cache.record(mint, creator=creator)
                 return
             if tx_type is not None and tx_type != "migrate":
                 return

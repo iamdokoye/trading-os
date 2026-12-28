@@ -103,7 +103,7 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v4}
+      COHORT: ${COHORT:-v5}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       DEFAULT_AUTO_TRADE_SOL: ${DEFAULT_AUTO_TRADE_SOL:-0.1}
       VET_SCAN_MS: ${VET_SCAN_MS:-60000}
@@ -128,7 +128,7 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v4}
+      COHORT: ${COHORT:-v5}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       WATCHER_POLL_MS: ${WATCHER_POLL_MS:-2000}
       JUPITER_MARK_MS: ${JUPITER_MARK_MS:-2000}
@@ -159,7 +159,7 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v4}
+      COHORT: ${COHORT:-v5}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       MAX_SNIPE_SOL: ${MAX_SNIPE_SOL:-0.15}
       MAX_SNIPE_POSITIONS: ${MAX_SNIPE_POSITIONS:-10}
@@ -206,7 +206,7 @@ services:
       - ../.env
     environment:
       <<: *common-env
-      COHORT: ${COHORT:-v4}
+      COHORT: ${COHORT:-v5}
       EXECUTION_MODE: ${EXECUTION_MODE:-paper}
       DASHBOARD_HOST: "0.0.0.0"
       DASHBOARD_PORT: ${DASHBOARD_PORT:-8787}

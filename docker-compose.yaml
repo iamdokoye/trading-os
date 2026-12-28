@@ -35,7 +35,7 @@ x-common-env: &common-env
 
 x-gateway-env: &gateway-env
   <<: *common-env
-  COHORT: ${COHORT:-v4}
+  COHORT: ${COHORT:-v5}
   EXECUTION_MODE: ${EXECUTION_MODE:-paper}
   BURNER_PRIVATE_KEY: ${BURNER_PRIVATE_KEY:-}
   WALLET_ADDRESS: ${WALLET_ADDRESS:-}
@@ -236,7 +236,7 @@ services:
     environment:
       <<: *gateway-env
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
       timeout: 5s
       retries: 5

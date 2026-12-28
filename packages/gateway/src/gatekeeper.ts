@@ -330,6 +330,8 @@ export interface AuditOptions {
   requireHoneypotVerified?: boolean;
   /** When true (e.g. snipes), a detected slot-0 sniper bundle fails Gatekeeper instead of warning. */
   requireBundleCheck?: boolean;
+  /** When true, top-10 non-vault holder concentration above config.maxTop10ConcentrationPct fails Gatekeeper. */
+  enforceTop10Cap?: boolean;
 }
 
 export interface BundleRiskResult {
@@ -482,9 +484,13 @@ export async function auditToken(
     }
   }
 
-  // 3b. Slot-0 sniper bundle check (informational warning; Gatekeeper blocks honeypots/rug mechanics only)
+  // 3b. Slot-0 sniper bundle check (blocks when requireBundleCheck is set, else warns)
   if (bundleRisk.highRisk) {
-    warnings.push(bundleRisk.reason);
+    if (options.requireBundleCheck) {
+      failures.push(bundleRisk.reason);
+    } else {
+      warnings.push(bundleRisk.reason);
+    }
   }
 
   // 3. Liquidity check
@@ -503,17 +509,22 @@ export async function auditToken(
     warnings.push("Pool creation time unknown");
   }
 
-  // 5. Top-10 holder concentration check (warning here; scored by Predictive Shield)
+  // 5. Top-10 holder concentration check (blocks when enforceTop10Cap is set, else advisory warning)
   if (top10ExclVaultPct !== null && top10ExclVaultPct > config.maxTop10ConcentrationPct) {
-    warnings.push(
-      `Top-10 non-vault holders ${top10ExclVaultPct}% > ${config.maxTop10ConcentrationPct}% max`
-    );
+    const msg = `Top-10 non-vault holders ${top10ExclVaultPct}% > ${config.maxTop10ConcentrationPct}% max`;
+    if (options.enforceTop10Cap) {
+      failures.push(msg);
+    } else {
+      warnings.push(msg);
+    }
   }
 
-  // 6. Proven LP lock/burn failure & RugCheck flags (never reject fresh pools just because RugCheck hasn't indexed them)
+  // 6. Proven LP lock/burn failure & RugCheck flags (never reject fresh PumpSwap/Raydium pools just because
+  // RugCheck hasn't indexed them; Meteora DLMM pools CAN be single-sided pulled instantly, so fail closed on unverified Meteora LP).
   const dangerRisks = rugCheck.risks.filter((r) => r.level?.toLowerCase() === "danger");
   const lpDanger = dangerRisks.some((r) => /\b(lp|unlocked|liquidity)\b/i.test(r.name || ""));
   const lpLockedPct = rugCheck.lpLockedPct ?? null;
+  const isMeteora = token.venue.toLowerCase().includes("meteora");
   if (
     lpDanger ||
     (rugCheck.status === "ok" &&
@@ -524,6 +535,9 @@ export async function auditToken(
   ) {
     const pctStr = lpLockedPct !== null ? `${lpLockedPct.toFixed(1)}%` : "unverified";
     failures.push(`LP not sufficiently burned/locked (${pctStr} locked)`);
+  } else if (isMeteora && options.requireHoneypotVerified && (lpLockedPct === null || lpLockedPct < 80)) {
+    const pctStr = lpLockedPct !== null ? `${lpLockedPct.toFixed(1)}%` : "unverified";
+    failures.push(`LP not sufficiently burned/locked on Meteora DLMM (${pctStr} locked)`);
   } else if (rugCheck.status === "ok" && lpLockedPct === null) {
     warnings.push("LP lock status unverified (RugCheck missing lpLockedPct)");
   }

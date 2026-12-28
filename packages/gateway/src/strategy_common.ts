@@ -2,6 +2,7 @@ import { config } from "./config.js";
 import {
   getRecentSymbolCollisionCount,
   hasPositionForMint,
+  hasRecentPositionForMint,
   publishAlert,
   pushToExecQueue,
   recordGatekeeperAudit,
@@ -37,6 +38,10 @@ export interface VetAndEnqueueParams {
   /** Minimum required Predictive Shield p_winner_2x probability (optional, filters flat dead-money setups). */
   minWinner2xProb?: number;
   minLiquidityUsd?: number;
+  /** Enforces top-10 concentration cap during Gatekeeper audit (defaults to true for automated strategies). */
+  enforceTop10Cap?: boolean;
+  /** Skip entry if any strategy already traded this mint within the last N hours (prevents late chasing). */
+  preventCrossStrategyChasingHours?: number;
 }
 
 export async function vetAndEnqueueSignal(
@@ -44,6 +49,16 @@ export async function vetAndEnqueueSignal(
 ): Promise<{ enqueued: boolean; reason: string; shield?: ShieldScoreResult }> {
   if (await hasPositionForMint(params.mint, params.strategy)) {
     return { enqueued: false, reason: `Already holding ${params.strategy} position for ${params.mint}` };
+  }
+  if (
+    params.preventCrossStrategyChasingHours &&
+    params.preventCrossStrategyChasingHours > 0 &&
+    (await hasRecentPositionForMint(params.mint, params.preventCrossStrategyChasingHours))
+  ) {
+    return {
+      enqueued: false,
+      reason: `Skipped cross-strategy chase: mint ${params.mint} already traded within ${params.preventCrossStrategyChasingHours}h`,
+    };
   }
 
   const resolved: ResolvedToken | null = params.resolved ?? (await resolveToken(params.mint));
@@ -63,6 +78,7 @@ export async function vetAndEnqueueSignal(
     params.audit ??
     (await auditToken(resolved, {
       requireHoneypotVerified: true,
+      enforceTop10Cap: params.enforceTop10Cap ?? true,
     }));
   if (!params.audit) {
     const flags = extractGatekeeperFlags(audit);

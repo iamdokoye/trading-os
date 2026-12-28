@@ -75,10 +75,14 @@ async def test_migration_listener_records_create_and_computes_fill_on_migrate(mo
 
     valid_mint = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
     valid_pool = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2"
+    valid_creator = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
 
-    # 1. PumpPortal create event records launch timestamp without spawning migration task
-    await listener._handle_message(json.dumps({"txType": "create", "mint": valid_mint}))
+    # 1. PumpPortal create event records launch timestamp + creator without spawning migration task
+    await listener._handle_message(
+        json.dumps({"txType": "create", "mint": valid_mint, "traderPublicKey": valid_creator})
+    )
     assert len(listener.launch_cache) == 1
+    assert listener.launch_cache.get_creator(valid_mint) == valid_creator
     assert len(listener._pending_tasks) == 0
 
     # Backdate creation time by 42s to verify fill calculation deterministically
@@ -92,7 +96,7 @@ async def test_migration_listener_records_create_and_computes_fill_on_migrate(mo
 
     monkeypatch.setattr("packages.recorder.migration_listener.register_migration", fake_register_migration)
 
-    # 2. Migration resolves and publishes bonding_curve_fill_seconds
+    # 2. Migration resolves and publishes bonding_curve_fill_seconds + creator_wallet
     await listener._resolve_and_register(
         mint=valid_mint,
         raw_pool=valid_pool,
@@ -105,8 +109,10 @@ async def test_migration_listener_records_create_and_computes_fill_on_migrate(mo
 
     assert "bonding_curve_fill_seconds" in captured["metadata"]
     assert captured["metadata"]["bonding_curve_fill_seconds"] >= 40.0
+    assert captured["metadata"]["creator_wallet"] == valid_creator
     assert len(redis.published) == 1
     channel, payload_str = redis.published[0]
     assert channel == "trading_os:migrations"
     payload = json.loads(payload_str)
     assert payload["bonding_curve_fill_seconds"] >= 40.0
+    assert payload["creator_wallet"] == valid_creator
