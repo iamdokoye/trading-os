@@ -397,14 +397,14 @@ export async function auditToken(
 
   // Run all on-chain RPC, RugCheck, bundle forensics, and round-trip honeypot queries concurrently
   const [mintCheck, top10ExclVaultPct, rugCheck, honeypotCheck, bundleRisk] = await Promise.all([
-    withTimeout(checkOnChainMint(mintPubkey), 1500, {
+    withTimeout(checkOnChainMint(mintPubkey), 2500, {
       mintAuthorityRevoked: null,
       freezeAuthorityRevoked: null,
       tokenProgram: "unknown" as const,
       dangerousExtensions: [],
       supply: null,
     }),
-    withTimeout(checkTop10Concentration(mintPubkey, null), 1000, null),
+    withTimeout(checkTop10Concentration(mintPubkey, null), 2500, null),
     token.isBondingCurve
       ? Promise.resolve<RugCheckSummary>({ status: "unindexed", score: null, lpLockedPct: null, risks: [] })
       : fetchRugCheck(token.mint),
@@ -424,7 +424,7 @@ export async function auditToken(
           reason: "Round-trip simulation timed out.",
         }),
     shouldCheckBundle
-      ? withTimeout(checkLaunchBundleRisk(mintPubkey), 1000, {
+      ? withTimeout(checkLaunchBundleRisk(mintPubkey), 2500, {
           checked: false,
           highRisk: false,
           slot0Count: 0,

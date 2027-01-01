@@ -22,6 +22,7 @@ import {
   ensureSchema,
   getRecentSymbolCollisionCount,
   getTokenLaunchContext,
+  hasPositionForMint,
   recordGatekeeperAudit,
   redis,
   type TokenLaunchContext,
@@ -37,8 +38,9 @@ import {
 import { vetAndEnqueueSignal } from "./strategy_common.js";
 
 export const SNIPE_MIN_LIQUIDITY_USD = 25_000;
+export const SNIPE_MAX_LIQUIDITY_USD = 250_000;
 export const SNIPE_MIN_VOLUME_5M_USD = 5_000;
-export const SNIPE_MIN_AVG_TX_USD = 25;
+export const SNIPE_MIN_AVG_TX_USD = 35;
 export const SNIPE_MIN_SELLS_5M = 5;
 export const SNIPE_SPOOF_RATIO_CAP = 8.0;
 export const SNIPE_SPOOF_AVG_TX_FLOOR_USD = 50;
@@ -47,6 +49,8 @@ export const SNIPE_MIN_WINNER_2X_PROB = 0.22;
 export const SNIPE_MIN_WINNER_30M_PROB = 0.25;
 export const SNIPE_MIN_CURVE_FILL_SEC = 20;
 export const SNIPE_MAX_CURVE_FILL_SEC = 12 * 3600;
+const TRADED_OR_PERM_LOCKOUT_MS = 24 * 60 * 60 * 1000;
+const SOFT_SHIELD_RETRY_MS = 5 * 60 * 1000;
 
 export interface LaunchContextGate {
   allowed: boolean;
@@ -130,6 +134,14 @@ export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
   if (liq < SNIPE_MIN_LIQUIDITY_USD) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Liquidity $${Math.round(liq)} < $${SNIPE_MIN_LIQUIDITY_USD.toLocaleString("en-US")} snipe floor` };
   }
+  if (liq > SNIPE_MAX_LIQUIDITY_USD) {
+    return {
+      eligible: false,
+      dynamicJitoTipSol: config.jitoTipSol,
+      score: 0,
+      reason: `Liquidity $${Math.round(liq).toLocaleString("en-US")} > $${SNIPE_MAX_LIQUIDITY_USD.toLocaleString("en-US")} snipe ceiling (non-migration pool)`,
+    };
+  }
   if (buys5m < 30) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Low 5m buy velocity (${buys5m} < 30)` };
   }
@@ -161,8 +173,8 @@ export function evaluateSnipeVelocity(token: ResolvedToken): SnipeEligibility {
       reason: `Spoofed buy ratio (${ratio.toFixed(1)}x > ${SNIPE_SPOOF_RATIO_CAP}x at $${avgTxUsd.toFixed(1)}/tx)`,
     };
   }
-  if (priceChange5m < -15) {
-    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Already dumping (${priceChange5m.toFixed(1)}% in 5m)` };
+  if (priceChange5m < 0) {
+    return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Negative 5m momentum (${priceChange5m.toFixed(1)}% < 0%)` };
   }
   if (priceChange5m > 120) {
     return { eligible: false, dynamicJitoTipSol: config.jitoTipSol, score: 0, reason: `Vertical chase (${priceChange5m.toFixed(1)}% in 5m > 120%)` };
@@ -186,12 +198,18 @@ const launchHints = new Map<string, { bondingCurveFillSeconds: number | null; cr
 async function processSnipeCandidate(mint: string): Promise<void> {
   const now = Date.now();
   if ((snipedOrChecked.get(mint) ?? 0) > now) return;
-  // Short in-flight lock during resolution/audit; extended to 10m once actually audited.
+  // Short in-flight lock during resolution/audit; extended below once checked or traded.
   snipedOrChecked.set(mint, now + 30_000);
   if (snipedOrChecked.size > 2000) {
     for (const [k, exp] of snipedOrChecked.entries()) {
       if (exp <= now) snipedOrChecked.delete(k);
     }
+  }
+
+  // Never re-audit mints already traded by snipe_migration (eliminates 80x/mint RPC spam across restarts)
+  if (await hasPositionForMint(mint, "snipe_migration")) {
+    snipedOrChecked.set(mint, now + TRADED_OR_PERM_LOCKOUT_MS);
+    return;
   }
 
   const resolved = await resolveToken(mint);
@@ -213,7 +231,7 @@ async function processSnipeCandidate(mint: string): Promise<void> {
   const launchCtx = await getTokenLaunchContext(resolved.mint, launchHints.get(resolved.mint));
   const launchGate = evaluateLaunchContext(launchCtx);
   if (!launchGate.allowed) {
-    snipedOrChecked.set(mint, now + 10 * 60 * 1000);
+    snipedOrChecked.set(mint, now + TRADED_OR_PERM_LOCKOUT_MS);
     console.log(`[bot-4:snipe] Launch forensics blocked ${resolved.symbol}: ${launchGate.reason}`);
     return;
   }
@@ -238,11 +256,11 @@ async function processSnipeCandidate(mint: string): Promise<void> {
   });
   const nonAgeFailures = audit.failures.filter((f) => !f.includes("block-0 PVP zone"));
   if (nonAgeFailures.length > 0) {
-    // Transient unindexed/unverified failures retry in 2m; permanent mint/freeze/honeypot blocks lock out 10m
+    // Transient unindexed/unverified failures retry in 2m; permanent mint/freeze/honeypot/tax blocks lock out 24h
     const transientOnly = gkFlags.failureFlags.every(
       (f) => f === "lp_not_locked" || f === "honeypot_unverified" || f === "mint_unverified" || f === "freeze_unverified" || f === "pool_too_young"
     );
-    snipedOrChecked.set(mint, now + (transientOnly ? 2 * 60 * 1000 : 10 * 60 * 1000));
+    snipedOrChecked.set(mint, now + (transientOnly ? 2 * 60 * 1000 : TRADED_OR_PERM_LOCKOUT_MS));
     console.log(`[bot-4:snipe] Rejected ${resolved.symbol}: ${nonAgeFailures.join("; ")}`);
     return;
   }
@@ -269,8 +287,8 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     features,
   });
   if (shield.blockEntry) {
-    // Soft Shield blocks (e.g. borderline pRug 0.50 on early flow) retry in 60s instead of locking out for 10m
-    snipedOrChecked.set(mint, now + 60 * 1000);
+    // Soft Shield blocks retry in 5m (prevents 60s re-audit loops while letting strengthening flows re-qualify)
+    snipedOrChecked.set(mint, now + SOFT_SHIELD_RETRY_MS);
     console.log(`[bot-4:snipe] Shield blocked ${resolved.symbol}: ${shield.reasons.join(", ")}`);
     return;
   }
@@ -300,7 +318,7 @@ async function processSnipeCandidate(mint: string): Promise<void> {
     minLiquidityUsd: SNIPE_MIN_LIQUIDITY_USD,
   });
 
-  snipedOrChecked.set(mint, now + 10 * 60 * 1000);
+  snipedOrChecked.set(mint, now + (res.enqueued ? TRADED_OR_PERM_LOCKOUT_MS : SOFT_SHIELD_RETRY_MS));
   if (res.enqueued) {
     console.log(`[bot-4:snipe] ⚡ Enqueued snipe ${resolved.symbol} (${mint.slice(0, 8)}...) tip=${boostedTip} SOL`);
   }

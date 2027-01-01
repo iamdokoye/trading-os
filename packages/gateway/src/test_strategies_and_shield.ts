@@ -424,8 +424,11 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
   assert.equal(vel.eligible, true);
   assert.ok(vel.dynamicJitoTipSol >= 0.0004 && vel.dynamicJitoTipSol <= 0.0008);
 
-  // Rejects thin <$25k pools, low <30 buy count, one-sided sells < 5, micro-tx bump bots (<$25/tx), spoofed buy ratios, and vertical >120% chases
+  // Rejects thin <$25k pools, abnormal >$250k pools, low <30 buy count, one-sided sells < 5, micro-tx bump bots (<$35/tx), negative 5m momentum, spoofed buy ratios, and vertical >120% chases
   assert.equal(evaluateSnipeVelocity({ ...tok, liquidityUsd: 20_000 }).eligible, false);
+  const giantPool = evaluateSnipeVelocity({ ...tok, liquidityUsd: 825_000 });
+  assert.equal(giantPool.eligible, false);
+  assert.match(giantPool.reason, /ceiling/);
   assert.equal(
     evaluateSnipeVelocity({
       ...tok,
@@ -440,13 +443,27 @@ function makePos(strategy: string, entryLiq = 18000): OpenPositionState {
     }).eligible,
     false
   );
-  // Micro-tx bump-bot trap (e.g. 600 buys / 30 sells on $9,000 vol = $14.3/tx)
+  // Micro-tx bump-bot trap (including borderline $26/tx like $LEANBOY)
   const bumpBot = evaluateSnipeVelocity({
     ...tok,
     rawPair: { ...tok.rawPair!, volume: { m5: 9_000 }, txns: { m5: { buys: 600, sells: 30 } } },
   });
   assert.equal(bumpBot.eligible, false);
   assert.match(bumpBot.reason, /bump-bot/);
+  const borderlineBump = evaluateSnipeVelocity({
+    ...tok,
+    rawPair: { ...tok.rawPair!, volume: { m5: 12_250 }, txns: { m5: { buys: 366, sells: 105 } } }, // $26/tx
+  });
+  assert.equal(borderlineBump.eligible, false);
+  assert.match(borderlineBump.reason, /bump-bot/);
+
+  // Negative 5m momentum rejected (prevents buying mid-dump)
+  const redMomentum = evaluateSnipeVelocity({
+    ...tok,
+    rawPair: { ...tok.rawPair!, priceChange: { m5: -6.5 } },
+  });
+  assert.equal(redMomentum.eligible, false);
+  assert.match(redMomentum.reason, /Negative 5m momentum/);
 
   // Extreme spoofed buy ratio (>8x at <$50/tx, e.g. 400 buys / 20 sells on $15,000 = $35.7/tx)
   const spoofRatio = evaluateSnipeVelocity({
